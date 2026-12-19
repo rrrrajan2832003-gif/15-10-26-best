@@ -379,6 +379,12 @@ object SelectionToolbarHelper {
             iconRes = R.drawable.ic_toolbar_google_translate,
             contentDesc = "Translate selection"
         ),
+        GEMINI(
+            id = "gemini",
+            label = "Gemini",
+            iconRes = R.drawable.ic_toolbar_gemini,
+            contentDesc = "Open in Floating Gemini"
+        ),
         SEARCH(
             id = "search",
             label = "Google Search",
@@ -436,7 +442,8 @@ object SelectionToolbarHelper {
 
         companion object {
             fun fromId(id: String): ToolbarAction? = when (id) {
-                "gemini" -> FLOATING_BROWSER
+                "gemini" -> GEMINI
+                "translate" -> GEMINI
                 "google_lens" -> FLOATING_GOOGLE_TRANSLATE
                 else -> entries.find { it.id == id }
             }
@@ -445,7 +452,7 @@ object SelectionToolbarHelper {
 
     val DEFAULT_ORDER: List<ToolbarAction> = listOf(
         ToolbarAction.SHARE,
-        ToolbarAction.TRANSLATE,
+        ToolbarAction.GEMINI,
         ToolbarAction.FLOATING_BROWSER,
         ToolbarAction.CHATGPT,
         ToolbarAction.SEARCH,
@@ -468,14 +475,20 @@ object SelectionToolbarHelper {
         if (saved.isEmpty()) return DEFAULT_ORDER
         val resolved = LinkedHashSet<ToolbarAction>()
         saved.split(",").forEach { token ->
-            ToolbarAction.fromId(token.trim())?.let { resolved.add(it) }
+            val mapped = ToolbarAction.fromId(token.trim())
+            if (mapped != null && mapped != ToolbarAction.TRANSLATE) {
+                resolved.add(mapped)
+            }
         }
         DEFAULT_ORDER.forEach { resolved.add(it) }
         return resolved.toList()
     }
 
     fun saveToolbarOrder(prefs: SharedPreferences, order: List<ToolbarAction>) {
-        val normalized = LinkedHashSet<ToolbarAction>(order)
+        val normalized = LinkedHashSet<ToolbarAction>()
+        order.forEach { action ->
+            normalized.add(if (action == ToolbarAction.TRANSLATE) ToolbarAction.GEMINI else action)
+        }
         DEFAULT_ORDER.forEach { normalized.add(it) }
         prefs.edit()
             .putString(PREF_SELECTION_TOOLBAR_ORDER, normalized.joinToString(",") { it.id })
@@ -492,12 +505,14 @@ object SelectionToolbarHelper {
         if (saved.isEmpty()) return emptySet()
         return saved.split(",")
             .mapNotNull { ToolbarAction.fromId(it.trim()) }
+            .filterNot { it == ToolbarAction.TRANSLATE }
             .toSet()
     }
 
     fun saveHiddenToolbarActions(prefs: SharedPreferences, hidden: Set<ToolbarAction>) {
+        val filtered = hidden.filterNot { it == ToolbarAction.TRANSLATE }
         prefs.edit()
-            .putString(PREF_SELECTION_TOOLBAR_HIDDEN, hidden.joinToString(",") { it.id })
+            .putString(PREF_SELECTION_TOOLBAR_HIDDEN, filtered.joinToString(",") { it.id })
             .apply()
     }
 
@@ -508,7 +523,7 @@ object SelectionToolbarHelper {
 
     fun getVisibleToolbarOrder(prefs: SharedPreferences): List<ToolbarAction> {
         val hidden = getHiddenToolbarActions(prefs)
-        return getToolbarOrder(prefs).filterNot { it in hidden }
+        return getToolbarOrder(prefs).filterNot { it in hidden || it == ToolbarAction.TRANSLATE }
     }
 
     /**

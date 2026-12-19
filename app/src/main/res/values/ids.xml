@@ -4,6 +4,7 @@
     <item name="btn_inline_ocr_copy" type="id" />
     <item name="btn_inline_word_speak" type="id" />
     <item name="btn_inline_word_translate" type="id" />
+    <item name="btn_inline_word_gemini" type="id" />
     <item name="btn_inline_word_search" type="id" />
     <item name="btn_inline_word_save_full" type="id" />
     <item name="btn_inline_word_ai_mode" type="id" />
@@ -18,6 +19,7 @@
     <item name="btn_cutout_copy_text" type="id" />
     <item name="btn_cutout_speak" type="id" />
     <item name="btn_cutout_translate" type="id" />
+    <item name="btn_cutout_gemini" type="id" />
     <item name="btn_cutout_visual_search" type="id" />
     <item name="btn_cutout_save" type="id" />
     <item name="btn_cutout_ai_mode" type="id" />

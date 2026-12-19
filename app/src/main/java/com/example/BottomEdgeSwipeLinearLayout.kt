@@ -5,21 +5,20 @@ import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import kotlin.math.abs
 
 /**
- * Edge & restore gesture container used by all floating windows and the Floating Shortcuts popup:
- * - Taps and clicks pass cleanly to children (`minClickSlopPx = 25f`).
- * - Swipe Up from bottom edge (`dy < -60px`) immediately closes/dismisses the floating window or popup.
- * - Swipe Down from bottom edge (`dy > 60px`) toggles maximize-to-full-size above navigation bar.
- * - Bottom-left corner (`40dp x 40dp`) diagonal swipe up-right (`dx > 60px && dy < -60px`) collapses
- *   the window into the left edge mini-bubble (`onBottomLeftDiagonalShrink`).
- * - When maximized (`isMaximizedProvider() == true`):
- *   - Left-to-right horizontal swipe (`dx > 90px && abs(dy) < 50px`) restores previous size.
- *   - Double-tap on title bar / non-input header or center area restores previous size.
+ * Ultra-smooth edge & restore gesture container used by all floating windows and the Floating Shortcuts popup:
+ * - Taps and clicks pass cleanly to children (`minClickSlopPx = 8.dp`).
+ * - Swipe Up from bottom handle (`dy < -22.dp`) immediately closes/dismisses on the very first swipe.
+ * - Swipe Down from bottom handle (`dy > 22.dp`) immediately maximizes/restores on the very first swipe.
+ * - Prevents inner WebViews from stealing bottom-edge swipe events via immediate child cancellation.
+ * - Bottom-left corner diagonal swipe up-right collapses the window into the left edge mini-bubble.
+ * - Double-tap on title bar / non-input area restores a maximized window.
  */
 class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
     context: Context,
@@ -29,14 +28,15 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density.coerceAtLeast(1f)
 
-    var bottomSwipeThresholdPx: Float = 60f
-    var horizontalRestoreThresholdPx: Float = 90f
-    var horizontalMaxVerticalDriftPx: Float = 50f
-    var diagonalShrinkThresholdPx: Float = 60f
-    var minClickSlopPx: Float = 25f
-    var bottomEdgeZoneHeightPx: Float = 16f * density
+    var bottomSwipeThresholdPx: Float = 22f * density
+    var horizontalRestoreThresholdPx: Float = 72f * density
+    var horizontalMaxVerticalDriftPx: Float = 50f * density
+    var diagonalShrinkThresholdPx: Float = 36f * density
+    var minClickSlopPx: Float = 8f * density
+    var bottomEdgeZoneHeightPx: Float = 28f * density
     var bottomLeftCornerZonePx: Float = 40f * density
     var excludedRightCornerPx: Float = 36f * density
+    var bottomFlickVelocityThresholdPx: Float = 420f * density
 
     var onBottomSwipeUpClose: (() -> Unit)? = null
     var onBottomSwipeDownMaximize: (() -> Unit)? = null
@@ -48,10 +48,12 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
 
     private var armedBottomBand = false
     private var armedBottomLeftCorner = false
+    private var childrenCanceledForSwipe = false
     private var handled = false
     private var downRawX = 0f
     private var downRawY = 0f
     private var ignoreDoubleTapForCurrentGesture = false
+    private var velocityTracker: VelocityTracker? = null
 
     private val doubleTapDetector = GestureDetector(
         context,
@@ -104,16 +106,30 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                     armedBottomBand = (onBottomSwipeUpClose != null || onBottomSwipeDownMaximize != null) &&
                         inBottomBand && !inResizeCorner
                     armedBottomLeftCorner = (onBottomLeftDiagonalShrink != null) && inBottomLeftCorner
+                    childrenCanceledForSwipe = false
                     handled = false
                     downRawX = ev.rawX
                     downRawY = ev.rawY
+
+                    if (armedBottomBand || armedBottomLeftCorner) {
+                        recycleVelocityTracker()
+                        velocityTracker = VelocityTracker.obtain()?.also { it.addMovement(rawScreenEvent(ev)) }
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if ((armedBottomBand || armedBottomLeftCorner) && !handled) {
+                        velocityTracker?.addMovement(rawScreenEvent(ev))
                         val dy = ev.rawY - downRawY
                         val dx = ev.rawX - downRawX
 
-                        // 1. Bottom-left diagonal shrink to mini edge bubble (dx > 60px, dy < -60px)
+                        // Cancel child WebView/scroll tracking early so it cannot steal our bottom-edge swipe
+                        if (!childrenCanceledForSwipe && abs(dy) >= minClickSlopPx && abs(dy) > abs(dx) * 0.8f) {
+                            childrenCanceledForSwipe = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            sendCancelToChildren(ev)
+                        }
+
+                        // 1. Bottom-left diagonal shrink to mini edge bubble
                         if (armedBottomLeftCorner &&
                             dx > diagonalShrinkThresholdPx &&
                             dy < -diagonalShrinkThresholdPx
@@ -121,19 +137,19 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                             handled = true
                             disarmAll()
                             onBottomLeftDiagonalShrink?.invoke()
-                            sendCancelToChildren(ev)
+                            if (!childrenCanceledForSwipe) {
+                                sendCancelToChildren(ev)
+                            }
                             return true
                         }
 
-                        // 2. Bottom edge vertical swipe up (close) / down (maximize)
-                        // If touch started in the bottom-left corner and user is moving up-right, yield slightly
-                        // so a diagonal shrink gesture isn't prematurely treated as a vertical close swipe.
-                        val waitingForDiagonal = armedBottomLeftCorner && dx > 20f && dy < 0f
+                        // 2. Bottom edge vertical swipe up (close) / down (maximize) — effortless 22dp trigger
+                        val waitingForDiagonal = armedBottomLeftCorner && dx > 16f * density && dy < 0f
                         if (armedBottomBand &&
                             !waitingForDiagonal &&
                             abs(dy) >= minClickSlopPx &&
-                            abs(dy) > bottomSwipeThresholdPx &&
-                            abs(dy) > abs(dx) * 1.15f
+                            abs(dy) >= bottomSwipeThresholdPx &&
+                            abs(dy) > abs(dx) * 0.85f
                         ) {
                             handled = true
                             disarmAll()
@@ -142,7 +158,13 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                             } else {
                                 onBottomSwipeDownMaximize?.invoke()
                             }
-                            sendCancelToChildren(ev)
+                            if (!childrenCanceledForSwipe) {
+                                sendCancelToChildren(ev)
+                            }
+                            return true
+                        }
+
+                        if (childrenCanceledForSwipe) {
                             return true
                         }
                     } else if (handled) {
@@ -151,9 +173,33 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                 }
                 MotionEvent.ACTION_UP -> {
                     val wasHandled = handled
+                    val wasArmedBottom = armedBottomBand
+                    val dy = ev.rawY - downRawY
+                    val dx = ev.rawX - downRawX
+                    val vy = velocityTracker?.let { vt ->
+                        vt.addMovement(rawScreenEvent(ev))
+                        vt.computeCurrentVelocity(1000)
+                        vt.yVelocity
+                    } ?: 0f
                     disarmAll()
+
                     if (wasHandled) {
                         return true
+                    }
+
+                    // Support crisp, short fast flicks on the bottom handle on the very first swipe
+                    if (wasArmedBottom &&
+                        abs(dy) >= 12f * density &&
+                        abs(vy) >= bottomFlickVelocityThresholdPx &&
+                        abs(dy) > abs(dx) * 0.8f
+                    ) {
+                        if (dy < 0f && onBottomSwipeUpClose != null) {
+                            onBottomSwipeUpClose?.invoke()
+                            return true
+                        } else if (dy > 0f && onBottomSwipeDownMaximize != null) {
+                            onBottomSwipeDownMaximize?.invoke()
+                            return true
+                        }
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -164,10 +210,28 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
         return super.dispatchTouchEvent(ev)
     }
 
+    private fun rawScreenEvent(ev: MotionEvent): MotionEvent {
+        return MotionEvent.obtain(ev).apply {
+            setLocation(ev.rawX, ev.rawY)
+        }
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
     private fun disarmAll() {
         armedBottomBand = false
         armedBottomLeftCorner = false
+        childrenCanceledForSwipe = false
         handled = false
+        recycleVelocityTracker()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        recycleVelocityTracker()
     }
 
     private fun sendCancelToChildren(ev: MotionEvent) {

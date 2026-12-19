@@ -497,6 +497,12 @@ class ScreenTextCopyController(
             onCutoutCopyImageToClipboardClicked = { boxRect, viewW, viewH ->
                 copyCutoutImageToClipboard(boxRect, viewW, viewH)
             },
+            onGeminiTextClicked = { text, question ->
+                openAiInFloatingBrowser("gemini", text, question, cutoutBitmap = null)
+            },
+            onCutoutGeminiClicked = { boxRect, overlappingNodes, viewW, viewH, question ->
+                launchGeminiCutout(boxRect, overlappingNodes, viewW, viewH, question)
+            },
             hideControlsUntilNodesReady = hideControlsUntilReady
         )
     }
@@ -515,6 +521,17 @@ class ScreenTextCopyController(
         }
         val accent = runCatching { getAccentColor() }.getOrDefault(Color.parseColor("#00E5FF"))
         when (providerId) {
+            "gemini" -> {
+                FloatingMiniApps.openGeminiInBrowser(
+                    context = context,
+                    manager = fwm,
+                    accentColor = accent,
+                    text = textOrQuery,
+                    question = question,
+                    cutoutBitmap = cutoutBitmap,
+                    stackNewInstance = true
+                )
+            }
             "chatgpt" -> {
                 FloatingMiniApps.openChatGptInBrowser(
                     context = context,
@@ -1018,6 +1035,23 @@ class ScreenTextCopyController(
         try {
             val queryForBrowser = if (cropped != null) "" else fallbackText
             openAiInFloatingBrowser("floating_browser", queryForBrowser, cleanQuestion, cropped)
+        } finally {
+            runCatching { if (cropped != null && !cropped.isRecycled) cropped.recycle() }
+        }
+    }
+
+    private fun launchGeminiCutout(
+        boxRect: RectF,
+        overlappingNodes: List<SmartDotAccessibilityService.ScreenTextNode>,
+        viewW: Int,
+        viewH: Int,
+        question: String = ""
+    ) {
+        val cleanQuestion = question.trim()
+        val fallbackText = overlappingNodes.joinToString(" ") { it.text }.trim()
+        val cropped = cropCutoutBitmap(boxRect, viewW, viewH)
+        try {
+            openAiInFloatingBrowser("gemini", if (cropped != null) "" else fallbackText, cleanQuestion, cropped)
         } finally {
             runCatching { if (cropped != null && !cropped.isRecycled) cropped.recycle() }
         }

@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -472,8 +473,9 @@ class FloatingWindowManager(
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             clipToOutline = true
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            bottomSwipeThresholdPx = 60f
-            bottomEdgeZoneHeightPx = 16f * density
+            bottomSwipeThresholdPx = 22f * density
+            minClickSlopPx = 8f * density
+            bottomEdgeZoneHeightPx = 28f * density
             excludedRightCornerPx = 36f * density
             onBeforeTouchDispatch = { ev ->
                 if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE || ev.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -522,8 +524,8 @@ class FloatingWindowManager(
             elevation = 14f * density
         }
 
-        // 1. Sleek Top Title Bar: [☰] [Icon] [Title]   [_] [□] [✕]
-        val headerHeightPx = (32 * density).toInt()
+        // 1. Ultra-slim 24dp Top Title Bar: [☰] [Icon] [Title]   [_] [□] [✕]
+        val headerHeightPx = (24 * density).toInt().coerceAtLeast(24)
         val titleBar = LinearLayout(context).apply {
             tag = "fw_title_bar_$windowId"
             orientation = LinearLayout.HORIZONTAL
@@ -532,10 +534,10 @@ class FloatingWindowManager(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 headerHeightPx
             )
-            setPadding((4 * density).toInt(), 0, (4 * density).toInt(), 0)
+            setPadding((3 * density).toInt(), 0, (3 * density).toInt(), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                val r = 15f * density
+                val r = 13f * density
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
                 setColor(accentColor)
             }
@@ -546,18 +548,18 @@ class FloatingWindowManager(
         val btnMenu = TextView(context).apply {
             tag = "fw_btn_menu_$windowId"
             text = "☰"
-            textSize = 14.5f
+            textSize = 11.5f
             gravity = Gravity.CENTER
             setTextColor(headerTextColor)
             contentDescription = "Menu $title"
-            layoutParams = LinearLayout.LayoutParams((30 * density).toInt(), (30 * density).toInt()).apply {
+            layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (24 * density).toInt()).apply {
                 marginEnd = (2 * density).toInt()
             }
         }
 
         val iconView = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams((14 * density).toInt(), (14 * density).toInt()).apply {
-                marginEnd = (5 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams((12 * density).toInt(), (12 * density).toInt()).apply {
+                marginEnd = (4 * density).toInt()
             }
             setImageResource(iconRes)
             setColorFilter(headerTextColor, PorterDuff.Mode.SRC_IN)
@@ -568,7 +570,7 @@ class FloatingWindowManager(
             tag = "fw_title_text_$windowId"
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             text = title
-            textSize = 12.5f
+            textSize = 11f
             setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
             setTextColor(headerTextColor)
             maxLines = 1
@@ -576,14 +578,14 @@ class FloatingWindowManager(
         }
 
         fun createChromeBtn(symbol: String, btnTag: String, desc: String): ImageButton {
-            val sizePx = (28 * density).toInt()
+            val sizePx = (24 * density).toInt()
             return ImageButton(context).apply {
                 tag = btnTag
                 contentDescription = desc
                 layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
                 setBackgroundColor(Color.TRANSPARENT)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
-                setPadding((5 * density).toInt(), (5 * density).toInt(), (5 * density).toInt(), (5 * density).toInt())
+                setPadding((4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
                 setColorFilter(headerTextColor, PorterDuff.Mode.SRC_IN)
                 val res = when (symbol) {
                     "min" -> R.drawable.ic_fw_minimize
@@ -773,11 +775,14 @@ class FloatingWindowManager(
             tag = "fw_bottom_handle_$windowId"
             contentDescription = "Swipe up to close or down to maximize $title"
             setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 bottomHandleHeightPx,
                 Gravity.BOTTOM
             )
+            // Absorb raw touches inside the bottom handle strip so inner WebViews never steal swipes
+            setOnTouchListener { _, _ -> true }
             addView(bottomHandlePill)
         }
 
@@ -883,13 +888,26 @@ class FloatingWindowManager(
         btnMinimize.setOnClickListener { minimizeToBubble(managed) }
         btnMaximize.setOnClickListener { toggleMaximize(managed) }
 
-        // Title Bar Drag-to-Move (snaps to half-hidden edge bubble when dragged to extreme left/right edge)
+        // Title Bar Drag-to-Move (smooth single-motion edge minimize on drag OR flick to left/right edge)
         titleBar.setOnTouchListener(object : View.OnTouchListener {
             private var startX = 0
             private var startY = 0
             private var downRawX = 0f
             private var downRawY = 0f
             private var moved = false
+            private var minimizedThisDrag = false
+            private var tracker: VelocityTracker? = null
+            private val edgeDockMarginPx = (36 * density).toInt()
+            private val liveEdgeTouchPx = 16f * density
+            private val flickMinVelocityPx = 750f * density
+
+            private fun obtainRawEvent(ev: MotionEvent): MotionEvent =
+                MotionEvent.obtain(ev).apply { setLocation(ev.rawX, ev.rawY) }
+
+            private fun cleanupTracker() {
+                tracker?.recycle()
+                tracker = null
+            }
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.actionMasked) {
@@ -899,20 +917,37 @@ class FloatingWindowManager(
                         downRawX = event.rawX
                         downRawY = event.rawY
                         moved = false
+                        minimizedThisDrag = false
+                        cleanupTracker()
+                        tracker = VelocityTracker.obtain()?.also { it.addMovement(obtainRawEvent(event)) }
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (managed.isMaximized) return true
+                        if (minimizedThisDrag || managed.isMaximized) return true
+                        tracker?.addMovement(obtainRawEvent(event))
                         val dx = event.rawX - downRawX
                         val dy = event.rawY - downRawY
-                        if (abs(dx) > 6 * density || abs(dy) > 6 * density) {
+                        if (abs(dx) > 5 * density || abs(dy) > 5 * density) {
                             moved = true
                         }
                         val metrics = context.resources.displayMetrics
+                        val screenW = metrics.widthPixels
+                        if (moved && event.rawX <= liveEdgeTouchPx && dx < -32f * density) {
+                            minimizedThisDrag = true
+                            cleanupTracker()
+                            minimizeToBubble(managed, EdgeDockSide.LEFT)
+                            return true
+                        }
+                        if (moved && event.rawX >= screenW - liveEdgeTouchPx && dx > 32f * density) {
+                            minimizedThisDrag = true
+                            cleanupTracker()
+                            minimizeToBubble(managed, EdgeDockSide.RIGHT)
+                            return true
+                        }
                         val insets = getSystemBarInsets(managed.rootView)
                         val minX = insets.left
                         val minY = insets.top
-                        val maxX = (metrics.widthPixels - insets.right - lp.width).coerceAtLeast(minX)
+                        val maxX = (screenW - insets.right - lp.width).coerceAtLeast(minX)
                         val maxY = (metrics.heightPixels - insets.bottom - lp.height).coerceAtLeast(minY)
                         lp.x = (startX + dx.toInt()).coerceIn(minX, maxX)
                         lp.y = (startY + dy.toInt()).coerceIn(minY, maxY)
@@ -922,14 +957,27 @@ class FloatingWindowManager(
                         return true
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (moved && !managed.isMaximized) {
+                        val dx = event.rawX - downRawX
+                        val vx = tracker?.let { vt ->
+                            vt.addMovement(obtainRawEvent(event))
+                            vt.computeCurrentVelocity(1000)
+                            vt.xVelocity
+                        } ?: 0f
+                        cleanupTracker()
+                        if (!minimizedThisDrag && moved && !managed.isMaximized) {
                             val screenW = context.resources.displayMetrics.widthPixels
-                            if (lp.x <= 10) {
+                            val flickLeft = vx < -flickMinVelocityPx && dx < -28f * density
+                            val flickRight = vx > flickMinVelocityPx && dx > 28f * density
+                            if (lp.x <= edgeDockMarginPx || event.rawX <= 36f * density || flickLeft) {
                                 minimizeToBubble(managed, EdgeDockSide.LEFT)
-                            } else if (lp.x + lp.width >= screenW - 10) {
+                            } else if (lp.x + lp.width >= screenW - edgeDockMarginPx || event.rawX >= screenW - 36f * density || flickRight) {
                                 minimizeToBubble(managed, EdgeDockSide.RIGHT)
                             }
                         }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        cleanupTracker()
                         return true
                     }
                 }

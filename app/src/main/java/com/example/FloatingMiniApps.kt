@@ -3114,6 +3114,46 @@ object FloatingMiniApps {
         )
     }
 
+    fun openGeminiInBrowser(
+        context: Context,
+        manager: FloatingWindowManager,
+        accentColor: Int,
+        text: String,
+        question: String = "",
+        cutoutBitmap: Bitmap? = null,
+        stackNewInstance: Boolean = false
+    ): FloatingWindowManager.ManagedWindow? {
+        val cleanQuestion = question.trim()
+        val combinedPrompt = SelectionToolbarHelper.combineQuestionWithText(cleanQuestion, text)
+        val imageUri = cutoutBitmap?.let { bmp ->
+            SelectionToolbarHelper.writeCutoutToCacheUri(context, bmp, fileName = "cutout.png")
+        }
+        val imageBase64 = cutoutBitmap?.let { bmp ->
+            encodeBitmapToPngBase64(bmp)
+        }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (imageUri != null) {
+            runCatching {
+                cm?.setPrimaryClip(ClipData.newUri(context.contentResolver, "Cutout Image", imageUri))
+            }
+        } else if (combinedPrompt.isNotEmpty()) {
+            runCatching {
+                cm?.setPrimaryClip(ClipData.newPlainText("SmartDot AI Query", combinedPrompt))
+            }
+        }
+        val hasCutoutImage = imageUri != null || !imageBase64.isNullOrBlank()
+        val promptForWeb = if (hasCutoutImage) cleanQuestion else combinedPrompt
+        return openFloatingAiWebWindow(
+            context = context,
+            manager = manager,
+            accentColor = accentColor,
+            aiModeId = "gemini",
+            stackNewInstance = stackNewInstance,
+            preloadImageBase64 = imageBase64,
+            preloadPromptText = promptForWeb.ifBlank { null }
+        )
+    }
+
     fun openChatGptInBrowser(
         context: Context,
         manager: FloatingWindowManager,
@@ -7303,6 +7343,50 @@ object FloatingMiniApps {
         )
     }
 
+    internal fun getTextPromptFillAndSendScript(promptText: String): String {
+        val safePrompt = JSONObject.quote(promptText)
+        return """
+            (function() {
+                if (window.__smartDotPromptInjected) return 'already_injected';
+                var promptStr = $safePrompt;
+                if (!promptStr || !promptStr.trim()) return 'empty';
+                var box = document.querySelector('rich-textarea [contenteditable="true"], div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea#prompt-textarea, textarea[aria-label*="prompt" i], textarea[aria-label*="Ask" i], textarea');
+                if (!box) return 'no_input';
+                window.__smartDotPromptInjected = true;
+                try {
+                    box.focus();
+                    if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+                        var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                        if (proto && proto.set) {
+                            proto.set.call(box, promptStr);
+                        } else {
+                            box.value = promptStr;
+                        }
+                    } else {
+                        var sel = window.getSelection();
+                        var range = document.createRange();
+                        range.selectNodeContents(box);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                        var inserted = false;
+                        try { inserted = document.execCommand('insertText', false, promptStr); } catch (_) {}
+                        if (!inserted) {
+                            box.textContent = promptStr;
+                        }
+                    }
+                    box.dispatchEvent(new Event('input', { bubbles: true }));
+                    box.dispatchEvent(new Event('change', { bubbles: true }));
+                } catch (_) {}
+
+                $AUTO_SEND_WATCHER_FN_JS
+                window.__smartDotAutoSent = false;
+                window.__smartDotAutoSendScheduled = false;
+                window.__smartDotStartAutoSendWatcher();
+                return 'injected';
+            })();
+        """.trimIndent()
+    }
+
     /**
      * Opens official Gemini, ChatGPT, or Google AI Mode web interfaces inside a movable &
      * resizable FloatingWindowManager overlay with full-bleed center WebView and Left ☰ Menu.
@@ -7313,7 +7397,9 @@ object FloatingMiniApps {
         manager: FloatingWindowManager,
         accentColor: Int,
         aiModeId: String,
-        stackNewInstance: Boolean = false
+        stackNewInstance: Boolean = false,
+        preloadImageBase64: String? = null,
+        preloadPromptText: String? = null
     ): FloatingWindowManager.ManagedWindow? {
         val (title, targetUrl, iconRes) = when (aiModeId) {
             "chatgpt" -> Triple(
@@ -7346,6 +7432,8 @@ object FloatingMiniApps {
             iconRes = iconRes,
             requiresTextInput = true
         ) { managed ->
+            var pendingImageB64 = preloadImageBase64
+            var pendingPrompt = preloadPromptText
             var isDesktopMode = false
             var isIncognitoMode = isBrowserIncognitoEnabled(context)
             val webView = KeepAliveWebView(context, enableClipboardImageActionMode = true).apply {
@@ -7362,6 +7450,68 @@ object FloatingMiniApps {
                             runCatching { CookieManager.getInstance().flush() }
                         }
                         view?.evaluateJavascript(CLIPBOARD_PASTE_LISTENER_JS, null)
+                        if (view == null) return
+
+                        val imgB64 = pendingImageB64
+                        val promptTxt = pendingPrompt.orEmpty()
+                        if (!imgB64.isNullOrEmpty()) {
+                            val js = getBase64UploadAndPromptScript(imgB64, promptTxt)
+                            view.evaluateJavascript(js) { res ->
+                                if (res?.contains("injected") == true) {
+                                    pendingImageB64 = null
+                                    pendingPrompt = null
+                                }
+                            }
+                            view.postDelayed({
+                                val retryImg = pendingImageB64
+                                if (!retryImg.isNullOrEmpty()) {
+                                    view.evaluateJavascript(
+                                        getBase64UploadAndPromptScript(retryImg, pendingPrompt.orEmpty())
+                                    ) { r ->
+                                        if (r?.contains("injected") == true) {
+                                            pendingImageB64 = null
+                                            pendingPrompt = null
+                                        }
+                                    }
+                                }
+                            }, 800L)
+                            view.postDelayed({
+                                val retryImg = pendingImageB64
+                                if (!retryImg.isNullOrEmpty()) {
+                                    view.evaluateJavascript(
+                                        getBase64UploadAndPromptScript(retryImg, pendingPrompt.orEmpty())
+                                    ) {
+                                        pendingImageB64 = null
+                                        pendingPrompt = null
+                                    }
+                                }
+                            }, 1800L)
+                        } else if (promptTxt.isNotBlank()) {
+                            val js = getTextPromptFillAndSendScript(promptTxt)
+                            view.evaluateJavascript(js) { res ->
+                                if (res?.contains("injected") == true) {
+                                    pendingPrompt = null
+                                }
+                            }
+                            view.postDelayed({
+                                val retryPrompt = pendingPrompt
+                                if (!retryPrompt.isNullOrBlank()) {
+                                    view.evaluateJavascript(getTextPromptFillAndSendScript(retryPrompt)) { r ->
+                                        if (r?.contains("injected") == true) {
+                                            pendingPrompt = null
+                                        }
+                                    }
+                                }
+                            }, 800L)
+                            view.postDelayed({
+                                val retryPrompt = pendingPrompt
+                                if (!retryPrompt.isNullOrBlank()) {
+                                    view.evaluateJavascript(getTextPromptFillAndSendScript(retryPrompt)) {
+                                        pendingPrompt = null
+                                    }
+                                }
+                            }, 1800L)
+                        }
                     }
                 }
                 webChromeClient = object : WebChromeClient() {

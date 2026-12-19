@@ -3502,6 +3502,15 @@ class FloatingService : Service() {
                 val fwm = getOrCreateFloatingWindowManager()
                 val accent = getConfiguredAccentColor()
                 when (providerId) {
+                    "gemini" -> FloatingMiniApps.openGeminiInBrowser(
+                        context = this,
+                        manager = fwm,
+                        accentColor = accent,
+                        text = textOrQuery,
+                        question = question,
+                        cutoutBitmap = cutoutBitmap,
+                        stackNewInstance = true
+                    )
                     "chatgpt" -> FloatingMiniApps.openChatGptInBrowser(
                         context = this,
                         manager = fwm,

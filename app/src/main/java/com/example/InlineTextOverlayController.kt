@@ -124,6 +124,8 @@ class InlineTextOverlayController(
         onCutoutBrowserAiClicked: ((cutoutRect: RectF, overlappingNodes: List<SmartDotAccessibilityService.ScreenTextNode>, viewW: Int, viewH: Int, question: String) -> Unit)? = null,
         onCopyFullImageToClipboardClicked: (() -> Unit)? = null,
         onCutoutCopyImageToClipboardClicked: ((cutoutRect: RectF, viewW: Int, viewH: Int) -> Unit)? = null,
+        onGeminiTextClicked: ((text: String, question: String) -> Unit)? = null,
+        onCutoutGeminiClicked: ((cutoutRect: RectF, overlappingNodes: List<SmartDotAccessibilityService.ScreenTextNode>, viewW: Int, viewH: Int, question: String) -> Unit)? = null,
         hideControlsUntilNodesReady: Boolean = false
     ) {
         val refs = setupBaseOverlay(
@@ -159,7 +161,9 @@ class InlineTextOverlayController(
             onWordBrowserAiClicked = onWordBrowserAiClicked,
             onCutoutBrowserAiClicked = onCutoutBrowserAiClicked,
             onCopyFullImageToClipboardClicked = onCopyFullImageToClipboardClicked,
-            onCutoutCopyImageToClipboardClicked = onCutoutCopyImageToClipboardClicked
+            onCutoutCopyImageToClipboardClicked = onCutoutCopyImageToClipboardClicked,
+            onGeminiTextClicked = onGeminiTextClicked,
+            onCutoutGeminiClicked = onCutoutGeminiClicked
         ) ?: return
 
         val (root, selView, controlsPill, wordActionBar, copyBtn) = refs
@@ -341,7 +345,9 @@ class InlineTextOverlayController(
         onWordBrowserAiClicked: ((String, String) -> Unit)? = null,
         onCutoutBrowserAiClicked: ((RectF, List<SmartDotAccessibilityService.ScreenTextNode>, Int, Int, String) -> Unit)? = null,
         onCopyFullImageToClipboardClicked: (() -> Unit)? = null,
-        onCutoutCopyImageToClipboardClicked: ((RectF, Int, Int) -> Unit)? = null
+        onCutoutCopyImageToClipboardClicked: ((RectF, Int, Int) -> Unit)? = null,
+        onGeminiTextClicked: ((String, String) -> Unit)? = null,
+        onCutoutGeminiClicked: ((RectF, List<SmartDotAccessibilityService.ScreenTextNode>, Int, Int, String) -> Unit)? = null
     ): BaseOverlayRefs? {
         dismissInternal()
 
@@ -613,7 +619,8 @@ class InlineTextOverlayController(
                     onShareTextClicked = onShareTextClicked,
                     onFullScreenTranslateClicked = onFullScreenTranslateClicked,
                     onWordGoogleTranslateClicked = onWordGoogleTranslateClicked,
-                    onCopyFullImageToClipboardClicked = onCopyFullImageToClipboardClicked
+                    onCopyFullImageToClipboardClicked = onCopyFullImageToClipboardClicked,
+                    onGeminiTextClicked = onGeminiTextClicked
                 )
             }
             if (index < wordTopRowCount) wordRow1.addView(btn) else wordRow2.addView(btn)
@@ -720,6 +727,7 @@ class InlineTextOverlayController(
                     onFullScreenTranslateClicked = onFullScreenTranslateClicked,
                     onCutoutGoogleTranslateClicked = onCutoutGoogleTranslateClicked,
                     onCutoutCopyImageToClipboardClicked = onCutoutCopyImageToClipboardClicked,
+                    onCutoutGeminiClicked = onCutoutGeminiClicked,
                     onDismiss = onDismiss
                 )
             }
@@ -935,6 +943,7 @@ class InlineTextOverlayController(
         return try {
             root.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             windowManager.addView(root, overlayParams)
+            root.requestFocus()
             ViewCompat.requestApplyInsets(root)
             registerRotationAndScreenOffWatchers()
             BaseOverlayRefs(root, selView, controlsPill, wordActionBar, copyBtn)
@@ -1013,7 +1022,8 @@ class InlineTextOverlayController(
         onShareTextClicked: ((String) -> Unit)?,
         onFullScreenTranslateClicked: (() -> Unit)?,
         onWordGoogleTranslateClicked: ((String) -> Unit)?,
-        onCopyFullImageToClipboardClicked: (() -> Unit)?
+        onCopyFullImageToClipboardClicked: (() -> Unit)?,
+        onGeminiTextClicked: ((String, String) -> Unit)?
     ) {
         val chosen = activeCopyableText.trim()
         when (action) {
@@ -1062,6 +1072,13 @@ class InlineTextOverlayController(
                         }
                     }
                 }
+            }
+            SelectionToolbarHelper.ToolbarAction.GEMINI -> {
+                val dismissCb = activeDismissCallback
+                dismissInternal()
+                val handler = onGeminiTextClicked ?: onGoogleAiModeTextClicked
+                handler?.invoke(chosen, question)
+                dismissCb?.invoke()
             }
             SelectionToolbarHelper.ToolbarAction.SEARCH -> {
                 if (chosen.isNotEmpty() || question.isNotEmpty()) {
@@ -1153,6 +1170,7 @@ class InlineTextOverlayController(
         onFullScreenTranslateClicked: (() -> Unit)?,
         onCutoutGoogleTranslateClicked: ((RectF, List<SmartDotAccessibilityService.ScreenTextNode>, Int, Int) -> Unit)?,
         onCutoutCopyImageToClipboardClicked: ((RectF, Int, Int) -> Unit)?,
+        onCutoutGeminiClicked: ((RectF, List<SmartDotAccessibilityService.ScreenTextNode>, Int, Int, String) -> Unit)?,
         onDismiss: () -> Unit
     ) {
         when (action) {
@@ -1193,6 +1211,12 @@ class InlineTextOverlayController(
                         }
                     }
                 }
+            }
+            SelectionToolbarHelper.ToolbarAction.GEMINI -> {
+                dismissInternal()
+                val handler = onCutoutGeminiClicked ?: onCutoutGoogleAiModeClicked
+                handler?.invoke(box, overlapping, viewW, viewH, question)
+                onDismiss()
             }
             SelectionToolbarHelper.ToolbarAction.SEARCH -> {
                 dismissInternal()
@@ -1340,7 +1364,9 @@ class InlineTextOverlayController(
     }
 
     private fun normalizeToolbarOrder(order: List<SelectionToolbarHelper.ToolbarAction>): List<SelectionToolbarHelper.ToolbarAction> {
-        return order.distinct()
+        return order
+            .map { if (it == SelectionToolbarHelper.ToolbarAction.TRANSLATE) SelectionToolbarHelper.ToolbarAction.GEMINI else it }
+            .distinct()
     }
 
     private fun wordActionButtonId(action: SelectionToolbarHelper.ToolbarAction): Int {
@@ -1348,6 +1374,7 @@ class InlineTextOverlayController(
             SelectionToolbarHelper.ToolbarAction.COPY -> R.id.btn_inline_ocr_copy
             SelectionToolbarHelper.ToolbarAction.SPEAK -> R.id.btn_inline_word_speak
             SelectionToolbarHelper.ToolbarAction.TRANSLATE -> R.id.btn_inline_word_translate
+            SelectionToolbarHelper.ToolbarAction.GEMINI -> R.id.btn_inline_word_gemini
             SelectionToolbarHelper.ToolbarAction.SEARCH -> R.id.btn_inline_word_search
             SelectionToolbarHelper.ToolbarAction.SAVE_IMAGE -> R.id.btn_inline_word_save_full
             SelectionToolbarHelper.ToolbarAction.GOOGLE_AI_MODE -> R.id.btn_inline_word_ai_mode
@@ -1365,6 +1392,7 @@ class InlineTextOverlayController(
             SelectionToolbarHelper.ToolbarAction.COPY -> R.id.btn_cutout_copy_text
             SelectionToolbarHelper.ToolbarAction.SPEAK -> R.id.btn_cutout_speak
             SelectionToolbarHelper.ToolbarAction.TRANSLATE -> R.id.btn_cutout_translate
+            SelectionToolbarHelper.ToolbarAction.GEMINI -> R.id.btn_cutout_gemini
             SelectionToolbarHelper.ToolbarAction.SEARCH -> R.id.btn_cutout_visual_search
             SelectionToolbarHelper.ToolbarAction.SAVE_IMAGE -> R.id.btn_cutout_save
             SelectionToolbarHelper.ToolbarAction.GOOGLE_AI_MODE -> R.id.btn_cutout_ai_mode

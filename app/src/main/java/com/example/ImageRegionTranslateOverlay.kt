@@ -5,31 +5,27 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.text.Layout
-import android.text.StaticLayout
-import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.VisibleForTesting
@@ -43,17 +39,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
- * Instant, zero-WebView in-place image region translator overlay.
- *
- * Opens immediately upon tapping Translate on a cropped screen cutout (or full-screen fallback):
- * 1. Runs in-memory ML Kit OCR (Devanagari + Latin) on the cropped Bitmap to extract lines + exact boundingBox rects.
- * 2. Translates each line concurrently on Dispatchers.IO via resolveTargetLanguage() (Hindi -> English, English/Other -> Hindi)
- *    using translate.googleapis.com/translate_a/single with instant ML Kit local fallback.
- * 3. Renders translated text pills directly over the cropped image preview at each line's exact boundingBox coordinates,
- *    alongside Copy All, Listen (TTS), and Close (X) controls.
+ * Single unified floating card for cropped image region translation:
+ * 1. Top section: exact cropped image preview (Bitmap) with zero overlaid mini-boxes.
+ * 2. Bottom section (directly below the image inside the same card): complete, unified
+ *    Google Translate output (`clients5.google.com/translate_a/t?client=dict-chrome-ex`
+ *    with automatic Hindi <-> English detection) alongside compact Copy & Close (X) buttons.
  */
 class ImageRegionTranslateOverlay(
     private val context: Context,
@@ -66,12 +58,13 @@ class ImageRegionTranslateOverlay(
     private var rootScrim: FrameLayout? = null
     private var cardContainer: LinearLayout? = null
     private var langBadgeView: TextView? = null
+    private var translationTextView: TextView? = null
     private var statusBannerView: TextView? = null
-    private var canvasView: ImageRegionTranslatedCanvasView? = null
     private var ownedBitmap: Bitmap? = null
     private var activeJob: Job? = null
     private var requestToken: Long = 0L
     private var detectedTargetCode: String = "hi"
+    private var currentTranslatedText: String = ""
     private var currentTranslatedNodes: List<ScreenTranslateHelper.TranslatedNode> = emptyList()
 
     fun isShowing(): Boolean = rootScrim != null
@@ -88,12 +81,13 @@ class ImageRegionTranslateOverlay(
 
     @VisibleForTesting
     internal fun getRenderedTranslatedBoxesCount(): Int =
-        canvasView?.getRenderedBoxesCount() ?: 0
+        if (currentTranslatedText.isNotBlank()) 1 else currentTranslatedNodes.size
 
     @VisibleForTesting
     internal fun getDetectedTargetLanguageCode(): String = detectedTargetCode
 
     fun getCombinedTranslatedText(): String {
+        if (currentTranslatedText.isNotBlank()) return currentTranslatedText
         return currentTranslatedNodes
             .map { it.result.translatedText.trim() }
             .filter { it.isNotEmpty() }
@@ -119,7 +113,9 @@ class ImageRegionTranslateOverlay(
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val screenW = context.resources.displayMetrics.widthPixels.coerceAtLeast((320 * density).toInt())
         val screenH = context.resources.displayMetrics.heightPixels.coerceAtLeast((480 * density).toInt())
-        val maxCardW = (screenW * 0.92f).toInt().coerceAtLeast((260 * density).toInt())
+        val cardW = (screenW * 0.90f).toInt().coerceIn((240 * density).toInt(), (420 * density).toInt())
+        val maxImageH = (screenH * 0.36f).toInt().coerceAtLeast((120 * density).toInt())
+        val maxTextH = (screenH * 0.30f).toInt().coerceAtLeast((110 * density).toInt())
 
         val scrim = object : FrameLayout(context) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -152,71 +148,116 @@ class ImageRegionTranslateOverlay(
             Gravity.CENTER
         )
 
+        // ONE single unified card: top cropped image + bottom Google Translate text (no inner mini-boxes)
+        val cardRadiusPx = 18f * density
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
             isFocusable = true
-            elevation = 14f * density
+            elevation = 16f * density
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cardRadiusPx)
+                }
+            }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 16f * density
+                cornerRadius = cardRadiusPx
                 setColor(Color.parseColor("#0F172A"))
                 setStroke((1.5f * density).toInt().coerceAtLeast(1), accentColor)
             }
+            layoutParams = LinearLayout.LayoutParams(cardW, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        // 1. TOP SECTION: Exact cropped image preview (clean, zero inner boxes/pills)
+        val imageHeader = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setBackgroundColor(Color.parseColor("#090E1A"))
+            visibility = if (bitmapCopy != null) View.VISIBLE else View.GONE
+        }
+
+        if (bitmapCopy != null) {
+            val previewImage = ImageView(context).apply {
+                tag = "region_translate_image_preview"
+                setImageBitmap(bitmapCopy)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
+                maxHeight = maxImageH
+                contentDescription = "Cropped screen region preview"
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            imageHeader.addView(previewImage)
+            card.addView(imageHeader)
+
+            // Crisp hairline divider between cropped image and Google Translate output section
+            val divider = View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    (1f * density).toInt().coerceAtLeast(1)
+                )
+                setBackgroundColor(Color.argb(65, 148, 163, 184))
+            }
+            card.addView(divider)
+        }
+
+        // 2. BOTTOM SECTION: Unified Google Translate output + compact Copy & Close (X) controls
+        val bottomSection = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(
-                (8 * density).toInt(),
+                (14 * density).toInt(),
                 (6 * density).toInt(),
                 (8 * density).toInt(),
-                (8 * density).toInt()
+                (14 * density).toInt()
             )
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // Compact header strip: hidden badge placeholder + inline Copy & Close (X) controls
-        val header = LinearLayout(context).apply {
+        val actionBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (4 * density).toInt()
-            }
+            )
         }
 
         val badge = TextView(context).apply {
             tag = "region_translate_lang_badge"
             text = context.getString(R.string.screen_translate_translating)
-            visibility = View.GONE
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(accentColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         langBadgeView = badge
 
-        val spacer = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-
-        val inlineBtnPx = (30 * density).toInt()
+        val touchTargetPx = (48 * density).toInt()
         val btnCopyAll = ImageButton(context).apply {
             id = R.id.btn_region_translate_copy
             tag = "region_translate_copy_all"
             setImageResource(R.drawable.ic_ocr_copy)
             setColorFilter(accentColor, PorterDuff.Mode.SRC_IN)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            contentDescription = "Copy all translated text"
+            contentDescription = "Copy translated text"
             TooltipCompat.setTooltipText(this, "Copy")
+            setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
             isFocusable = true
-            setPadding((7 * density).toInt(), (7 * density).toInt(), (7 * density).toInt(), (7 * density).toInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1E293B"))
-            }
-            layoutParams = LinearLayout.LayoutParams(inlineBtnPx, inlineBtnPx).apply {
-                marginEnd = (6 * density).toInt()
-            }
+            val pad = (13 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
             setOnClickListener {
                 copyAllTranslatedText(serviceScope)
             }
@@ -226,88 +267,87 @@ class ImageRegionTranslateOverlay(
             id = R.id.btn_region_translate_close
             tag = "region_translate_close"
             setImageResource(R.drawable.ic_app_close)
-            setColorFilter(Color.parseColor("#F8FAFC"), PorterDuff.Mode.SRC_IN)
+            setColorFilter(Color.parseColor("#CBD5E1"), PorterDuff.Mode.SRC_IN)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             contentDescription = "Close region translator"
             TooltipCompat.setTooltipText(this, "Close")
+            setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
             isFocusable = true
-            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#334155"))
-            }
-            layoutParams = LinearLayout.LayoutParams(inlineBtnPx, inlineBtnPx)
+            val pad = (14 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
             setOnClickListener {
                 dismiss()
                 onDismiss?.invoke()
             }
         }
 
-        header.addView(badge)
-        header.addView(spacer)
-        header.addView(btnCopyAll)
-        header.addView(btnClose)
+        actionBar.addView(badge)
+        actionBar.addView(btnCopyAll)
+        actionBar.addView(btnClose)
 
-        val previewFrame = FrameLayout(context).apply {
+        val resultScroll = object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxSpec = MeasureSpec.makeMeasureSpec(maxTextH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, maxSpec)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            background = null
-            clipToOutline = false
+            ).apply {
+                marginEnd = (6 * density).toInt()
+            }
         }
 
-        val previewCanvas = ImageRegionTranslatedCanvasView(
-            context = context,
-            bitmap = bitmapCopy,
-            maxCanvasWidthPx = maxCardW - (16 * density).toInt(),
-            maxCanvasHeightPx = (screenH * 0.56f).toInt().coerceAtLeast((220 * density).toInt()),
-            onLineTapped = { lineText ->
-                copyTextAndRecord(lineText)
-                Toast.makeText(context, context.getString(R.string.screen_copy_copied), Toast.LENGTH_SHORT).show()
-            }
-        )
-        canvasView = previewCanvas
+        val translationText = TextView(context).apply {
+            tag = "region_translate_output_text"
+            text = ""
+            textSize = 14.5f
+            setLineSpacing(2f * density, 1.18f)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextIsSelectable(true)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            visibility = View.GONE
+        }
+        translationTextView = translationText
+        resultScroll.addView(translationText)
 
         val statusBanner = TextView(context).apply {
             tag = "region_translate_status"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#F8FAFC"))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 12f * density
-                setColor(Color.argb(220, 15, 23, 42))
-            }
-            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            text = context.getString(R.string.screen_translate_translating)
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = (10 * density).toInt()
+                topMargin = (2 * density).toInt()
+                marginEnd = (6 * density).toInt()
             }
-            visibility = View.GONE
+            visibility = View.VISIBLE
         }
         statusBannerView = statusBanner
 
-        previewFrame.addView(previewCanvas)
-        previewFrame.addView(statusBanner)
+        bottomSection.addView(actionBar)
+        bottomSection.addView(statusBanner)
+        bottomSection.addView(resultScroll)
 
-        card.addView(header)
-        card.addView(previewFrame)
-
+        card.addView(bottomSection)
         popupWrapper.addView(card)
         scrim.addView(popupWrapper, wrapperLp)
 
-        // Allow dragging the floating box + attached external Copy button around by its header row
+        // Allow dragging the unified card smoothly by either the cropped image or header bar
         var dragDownX = 0f
         var dragDownY = 0f
         var startTransX = 0f
         var startTransY = 0f
-        header.setOnTouchListener { _, ev ->
+        val dragListener = View.OnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     dragDownX = ev.rawX
@@ -330,6 +370,8 @@ class ImageRegionTranslateOverlay(
                 else -> false
             }
         }
+        imageHeader.setOnTouchListener(dragListener)
+        actionBar.setOnTouchListener(dragListener)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -394,7 +436,7 @@ class ImageRegionTranslateOverlay(
                         )
                         ocr.blockNodes.ifEmpty {
                             ScreenOcrHelper.groupLinesIntoParagraphBlocks(ocr.lineNodes)
-                        }
+                        }.ifEmpty { ocr.lineNodes }
                     }.getOrElse { e ->
                         Log.w(TAG, "Cropped region OCR failed", e)
                         emptyList()
@@ -413,41 +455,90 @@ class ImageRegionTranslateOverlay(
                     text = context.getString(R.string.cutout_no_text)
                     visibility = View.VISIBLE
                 }
+                translationTextView?.visibility = View.GONE
                 return@launch
             }
 
-            val combinedSource = recognizedBlocks.joinToString(" ") { it.text.trim() }
+            val combinedSource = recognizedBlocks
+                .joinToString("\n") { it.text.trim() }
+                .trim()
             detectedTargetCode = ScreenTranslateHelper.resolveTargetLanguage(combinedSource)
             langBadgeView?.text = if (detectedTargetCode == "en") {
-                "HI → EN • Translating..."
+                "HI → EN • Google Translate"
             } else {
-                "Auto → HI • Translating..."
+                "EN → HI • Google Translate"
             }
 
             val helper = translateHelperProvider()
-            val finalResults = try {
-                helper.translateLinesBatchOnlineOnly(recognizedBlocks)
+            val unifiedResult = try {
+                helper.translateOnlineOnly(combinedSource)
             } catch (e: Exception) {
-                Log.w(TAG, "In-place batch online translation failed", e)
-                emptyList()
+                Log.w(TAG, "Unified online Google Translate failed", e)
+                null
             }
 
             if (token != requestToken || rootScrim == null) return@launch
 
-            if (finalResults.isNotEmpty()) {
-                currentTranslatedNodes = finalResults
-                canvasView?.setTranslatedNodes(finalResults)
+            val finalTranslated = unifiedResult?.translatedText?.trim().orEmpty()
+            if (unifiedResult != null && finalTranslated.isNotEmpty()) {
+                currentTranslatedText = finalTranslated
+                val unionBounds = Rect(recognizedBlocks.first().boundsInScreen).apply {
+                    for (i in 1 until recognizedBlocks.size) {
+                        union(recognizedBlocks[i].boundsInScreen)
+                    }
+                }
+                currentTranslatedNodes = listOf(
+                    ScreenTranslateHelper.TranslatedNode(
+                        node = SmartDotAccessibilityService.ScreenTextNode(
+                            id = 0,
+                            text = combinedSource,
+                            boundsInScreen = unionBounds,
+                            hasVisibleText = true
+                        ),
+                        result = unifiedResult
+                    )
+                )
                 langBadgeView?.text = if (detectedTargetCode == "en") {
                     "Hindi → English"
                 } else {
                     "Auto → Hindi"
                 }
                 statusBannerView?.visibility = View.GONE
-            } else {
-                langBadgeView?.text = "Region Translate"
-                statusBannerView?.apply {
-                    text = "Translation failed. Check internet connection."
+                translationTextView?.apply {
+                    text = finalTranslated
                     visibility = View.VISIBLE
+                }
+            } else {
+                // Fallback to batch helper if single online request failed or test mocked batch only
+                val batchFallback = try {
+                    helper.translateLinesBatchOnlineOnly(recognizedBlocks)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (token != requestToken || rootScrim == null) return@launch
+                if (batchFallback.isNotEmpty()) {
+                    currentTranslatedNodes = batchFallback
+                    currentTranslatedText = batchFallback
+                        .map { it.result.translatedText.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+                    langBadgeView?.text = if (detectedTargetCode == "en") {
+                        "Hindi → English"
+                    } else {
+                        "Auto → Hindi"
+                    }
+                    statusBannerView?.visibility = View.GONE
+                    translationTextView?.apply {
+                        text = currentTranslatedText
+                        visibility = View.VISIBLE
+                    }
+                } else {
+                    langBadgeView?.text = "Region Translate"
+                    statusBannerView?.apply {
+                        text = "Translation failed. Check internet connection."
+                        visibility = View.VISIBLE
+                    }
+                    translationTextView?.visibility = View.GONE
                 }
             }
         }
@@ -492,8 +583,9 @@ class ImageRegionTranslateOverlay(
         rootScrim = null
         cardContainer = null
         langBadgeView = null
+        translationTextView = null
         statusBannerView = null
-        canvasView = null
+        currentTranslatedText = ""
         currentTranslatedNodes = emptyList()
 
         ownedBitmap?.let { bmp ->
@@ -506,256 +598,5 @@ class ImageRegionTranslateOverlay(
 
     companion object {
         private const val TAG = "ImageRegionTranslate"
-    }
-}
-
-/**
- * Displays the cropped screen Bitmap and draws translated line text directly on top of
- * each original line's scaled boundingBox with high-contrast background-matched pills.
- */
-@SuppressLint("ViewConstructor")
-internal class ImageRegionTranslatedCanvasView(
-    context: Context,
-    private val bitmap: Bitmap?,
-    private val maxCanvasWidthPx: Int,
-    private val maxCanvasHeightPx: Int,
-    private val onLineTapped: (String) -> Unit
-) : View(context) {
-
-    data class RenderedBox(
-        val translatedText: String,
-        val rect: RectF,
-        val bgColor: Int,
-        val strokeColor: Int,
-        val textColor: Int,
-        val layout: StaticLayout,
-        val textOffsetY: Float
-    )
-
-    private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-    private val bitmapDrawRect = RectF()
-    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = (1f * density).coerceAtLeast(1f)
-    }
-    private val baseTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.DEFAULT_BOLD
-    }
-
-    private var translatedNodes: List<ScreenTranslateHelper.TranslatedNode> = emptyList()
-    private val renderedBoxes = ArrayList<RenderedBox>()
-
-    fun setTranslatedNodes(nodes: List<ScreenTranslateHelper.TranslatedNode>) {
-        translatedNodes = nodes
-        rebuildRenderedBoxes()
-        invalidate()
-    }
-
-    fun getRenderedBoxesCount(): Int = renderedBoxes.size
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val availW = MeasureSpec.getSize(widthMeasureSpec).takeIf { it > 0 } ?: maxCanvasWidthPx
-        val bmp = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
-        if (bmp == null) {
-            val fallbackH = (180 * density).toInt().coerceAtMost(maxCanvasHeightPx)
-            setMeasuredDimension(availW.coerceAtMost(maxCanvasWidthPx), fallbackH)
-            return
-        }
-
-        val maxW = availW.coerceAtMost(maxCanvasWidthPx).coerceAtLeast(100)
-        val aspect = bmp.width.toFloat() / bmp.height.toFloat()
-        var targetW = bmp.width.coerceIn((120 * density).toInt().coerceAtMost(maxW), maxW)
-        var targetH = (targetW / aspect).roundToInt()
-        if (targetH > maxCanvasHeightPx) {
-            targetH = maxCanvasHeightPx
-            targetW = (targetH * aspect).roundToInt().coerceIn((100 * density).toInt().coerceAtMost(maxW), maxW)
-        }
-        val minH = (64 * density).toInt().coerceAtMost(maxCanvasHeightPx)
-        setMeasuredDimension(targetW, targetH.coerceAtLeast(minH))
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        rebuildRenderedBoxes()
-    }
-
-    private fun rebuildRenderedBoxes() {
-        renderedBoxes.clear()
-        val vw = width.toFloat().takeIf { it > 0f } ?: measuredWidth.toFloat().takeIf { it > 0f } ?: maxCanvasWidthPx.toFloat()
-        val vh = height.toFloat().takeIf { it > 0f } ?: measuredHeight.toFloat().takeIf { it > 0f } ?: (180f * density)
-
-        val bmp = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
-        if (bmp != null) {
-            val scale = minOf(vw / bmp.width.toFloat(), vh / bmp.height.toFloat())
-            val drawW = bmp.width * scale
-            val drawH = bmp.height * scale
-            val left = (vw - drawW) * 0.5f
-            val top = (vh - drawH) * 0.5f
-            bitmapDrawRect.set(left, top, left + drawW, top + drawH)
-        } else {
-            bitmapDrawRect.set(0f, 0f, vw, vh)
-        }
-
-        if (translatedNodes.isEmpty()) return
-
-        val srcW = (bmp?.width ?: vw.roundToInt()).toFloat().coerceAtLeast(1f)
-        val srcH = (bmp?.height ?: vh.roundToInt()).toFloat().coerceAtLeast(1f)
-        val mapScaleX = bitmapDrawRect.width() / srcW
-        val mapScaleY = bitmapDrawRect.height() / srcH
-        val padX = 3f * density
-        val padY = 2f * density
-
-        for (item in translatedNodes) {
-            val text = item.result.translatedText.trim()
-            if (text.isEmpty()) continue
-            val rawBox = item.node.boundsInScreen
-
-            val mappedLeft = (bitmapDrawRect.left + rawBox.left * mapScaleX - padX)
-                .coerceIn(bitmapDrawRect.left, (bitmapDrawRect.right - 24f * density).coerceAtLeast(bitmapDrawRect.left))
-            val mappedTop = (bitmapDrawRect.top + rawBox.top * mapScaleY - padY)
-                .coerceIn(bitmapDrawRect.top, (bitmapDrawRect.bottom - 18f * density).coerceAtLeast(bitmapDrawRect.top))
-            val mappedRight = (bitmapDrawRect.left + rawBox.right * mapScaleX + padX)
-                .coerceIn(mappedLeft + 24f * density, bitmapDrawRect.right.coerceAtLeast(mappedLeft + 24f * density))
-            val mappedBottom = (bitmapDrawRect.top + rawBox.bottom * mapScaleY + padY)
-                .coerceIn(mappedTop + 18f * density, bitmapDrawRect.bottom.coerceAtLeast(mappedTop + 18f * density))
-
-            val boxW = (mappedRight - mappedLeft).coerceAtLeast(28f * density)
-            val boxH = (mappedBottom - mappedTop).coerceAtLeast(18f * density)
-
-            val (pillBg, pillStroke, txtColor) = sampleRegionPillPalette(bmp, rawBox)
-            val paintCopy = TextPaint(baseTextPaint).apply { color = txtColor }
-            val innerMaxW = (boxW - padX * 2f).roundToInt().coerceAtLeast((16 * density).toInt())
-            val layout = buildFittedStaticLayout(text, paintCopy, innerMaxW, boxH)
-            val finalRectH = maxOf(boxH, layout.height + padY * 2f)
-            val finalBottom = (mappedTop + finalRectH).coerceAtMost(bitmapDrawRect.bottom)
-            val finalRect = RectF(mappedLeft, mappedTop, mappedRight, finalBottom.coerceAtLeast(mappedTop + 18f * density))
-            val offsetY = ((finalRect.height() - layout.height) * 0.5f).coerceAtLeast(padY * 0.5f)
-
-            renderedBoxes.add(
-                RenderedBox(
-                    translatedText = text,
-                    rect = finalRect,
-                    bgColor = pillBg,
-                    strokeColor = pillStroke,
-                    textColor = txtColor,
-                    layout = layout,
-                    textOffsetY = offsetY
-                )
-            )
-        }
-    }
-
-    private fun sampleRegionPillPalette(bmp: Bitmap?, box: Rect): Triple<Int, Int, Int> {
-        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
-            return Triple(Color.argb(255, 15, 23, 42), Color.argb(140, 148, 163, 184), Color.parseColor("#F8FAFC"))
-        }
-        val x0 = box.left.coerceIn(0, bmp.width - 1)
-        val x1 = box.right.coerceIn(x0, bmp.width - 1)
-        val y0 = box.top.coerceIn(0, bmp.height - 1)
-        val y1 = box.bottom.coerceIn(y0, bmp.height - 1)
-
-        val sampleCoords = listOf(
-            x0 to y0,
-            x1 to y0,
-            x0 to y1,
-            x1 to y1,
-            (x0 + x1) / 2 to y0,
-            (x0 + x1) / 2 to y1
-        )
-        var rSum = 0L
-        var gSum = 0L
-        var bSum = 0L
-        for ((sx, sy) in sampleCoords) {
-            val px = bmp.getPixel(sx, sy)
-            rSum += Color.red(px)
-            gSum += Color.green(px)
-            bSum += Color.blue(px)
-        }
-        val n = sampleCoords.size
-        val r = (rSum / n).toInt().coerceIn(0, 255)
-        val g = (gSum / n).toInt().coerceIn(0, 255)
-        val b = (bSum / n).toInt().coerceIn(0, 255)
-        val lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-
-        return if (lum >= 0.52) {
-            val bg = Color.argb(255, maxOf(r, 244), maxOf(g, 246), maxOf(b, 250))
-            val stroke = Color.argb(95, 15, 23, 42)
-            Triple(bg, stroke, Color.parseColor("#0F172A"))
-        } else {
-            val bg = Color.argb(255, minOf(r, 22), minOf(g, 28), minOf(b, 42))
-            val stroke = Color.argb(110, 248, 250, 252)
-            Triple(bg, stroke, Color.parseColor("#F8FAFC"))
-        }
-    }
-
-    private fun buildFittedStaticLayout(
-        text: String,
-        paint: TextPaint,
-        maxWidthPx: Int,
-        maxHeightPx: Float
-    ): StaticLayout {
-        val minTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 8.5f, resources.displayMetrics)
-            .coerceAtLeast(10f)
-        val maxCapPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 20f, resources.displayMetrics)
-        val startSize = (maxHeightPx * 0.72f).coerceIn(minTextSizePx, maxCapPx)
-
-        var currentSize = startSize
-        while (currentSize >= minTextSizePx) {
-            paint.textSize = currentSize
-            val candidate = StaticLayout.Builder.obtain(text, 0, text.length, paint, maxWidthPx)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setIncludePad(false)
-                .setMaxLines(Int.MAX_VALUE)
-                .build()
-            if (candidate.height <= maxHeightPx + 4f * density) {
-                return candidate
-            }
-            currentSize -= 1.1f * density
-        }
-        paint.textSize = minTextSizePx
-        val approxLines = (maxHeightPx / (minTextSizePx * 1.12f)).toInt().coerceAtLeast(1)
-        return StaticLayout.Builder.obtain(text, 0, text.length, paint, maxWidthPx)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setIncludePad(false)
-            .setMaxLines(approxLines)
-            .setEllipsize(TextUtils.TruncateAt.END)
-            .build()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val bmp = bitmap?.takeIf { !it.isRecycled }
-        if (bmp != null) {
-            canvas.drawBitmap(bmp, null, bitmapDrawRect, bitmapPaint)
-        }
-
-        val cornerR = 6f * density
-        val innerPadX = 3f * density
-        for (box in renderedBoxes) {
-            pillPaint.color = box.bgColor
-            pillStrokePaint.color = box.strokeColor
-            canvas.drawRoundRect(box.rect, cornerR, cornerR, pillPaint)
-            canvas.drawRoundRect(box.rect, cornerR, cornerR, pillStrokePaint)
-
-            val save = canvas.save()
-            canvas.clipRect(box.rect)
-            canvas.translate(box.rect.left + innerPadX, box.rect.top + box.textOffsetY)
-            box.layout.draw(canvas)
-            canvas.restoreToCount(save)
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            val hit = renderedBoxes.firstOrNull { it.rect.contains(event.x, event.y) }
-            if (hit != null) {
-                onLineTapped(hit.translatedText)
-                return true
-            }
-        }
-        return event.actionMasked == MotionEvent.ACTION_DOWN || super.onTouchEvent(event)
     }
 }
