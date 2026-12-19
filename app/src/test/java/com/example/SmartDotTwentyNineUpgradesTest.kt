@@ -1450,11 +1450,11 @@ class SmartDotTwentyNineUpgradesTest {
                 android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars(),
                 aiWin.layoutParams.fitInsetsTypes
             )
-            val screenH = appContext.resources.displayMetrics.heightPixels
-            val sysInsets = fwm.getSystemBarInsets(aiWin.rootView)
-            assertEquals(sysInsets.top, aiWin.layoutParams.y)
-            assertEquals((screenH - sysInsets.top - sysInsets.bottom).coerceAtLeast(320), aiWin.layoutParams.height)
-            assertTrue("Window bottom must sit strictly at or above nav bar", aiWin.layoutParams.y + aiWin.layoutParams.height <= screenH - sysInsets.bottom)
+            val usableH = fwm.getUsableAppHeightPx(aiWin.rootView)
+            assertEquals(0, aiWin.layoutParams.x)
+            assertEquals("Maximized y must be 0 when FLAG_LAYOUT_IN_SCREEN is omitted (no top gap)", 0, aiWin.layoutParams.y)
+            assertEquals("Maximized height must match exact usable height between status bar and nav bar", usableH, aiWin.layoutParams.height)
+            assertTrue("Window bottom must sit strictly within usable app height", aiWin.layoutParams.y + aiWin.layoutParams.height <= usableH)
 
             // Verify ZERO WindowManager.updateViewLayout calls during keyboard open/close (uses internal contentHost padding)
             var imeUpdateCount = 0

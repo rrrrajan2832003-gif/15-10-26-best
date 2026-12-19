@@ -440,21 +440,19 @@ class FloatingWindowManager(
         }
 
         val dm = context.resources.displayMetrics
-        val sysInsets = getSystemBarInsets(null)
         val screenW = dm.widthPixels.coerceAtLeast((360 * density).toInt())
-        val screenH = getFullScreenHeightPx().coerceAtLeast((520 * density).toInt())
-        val maxSafeH = (screenH - sysInsets.top - sysInsets.bottom).coerceAtLeast(240)
+        val usableH = getUsableAppHeightPx(null).coerceAtLeast(240)
 
         val defaultW = (310 * density).toInt().coerceIn((220 * density).toInt(), (screenW * 0.92f).toInt())
         val defaultH = (430 * density).toInt().coerceIn(
-            minOf((240 * density).toInt(), maxSafeH),
-            minOf((screenH * 0.78f).toInt(), maxSafeH)
+            minOf((240 * density).toInt(), usableH),
+            minOf((usableH * 0.85f).toInt().coerceAtLeast(minOf((240 * density).toInt(), usableH)), usableH)
         )
         val cascadeOffset = ((activeWindows.size % 6) * 24 * density).toInt()
         val initialX = (((screenW - defaultW) / 2) + cascadeOffset).coerceIn(8, (screenW - defaultW - 8).coerceAtLeast(8))
-        val minInitialY = sysInsets.top
-        val maxInitialY = (screenH - sysInsets.bottom - defaultH).coerceAtLeast(minInitialY)
-        val initialY = (((screenH - defaultH) / 3) + cascadeOffset).coerceIn(minInitialY, maxInitialY)
+        // Without FLAG_LAYOUT_IN_SCREEN, y = 0 already starts immediately below the top status bar.
+        val maxInitialY = (usableH - defaultH).coerceAtLeast(0)
+        val initialY = (((usableH - defaultH) / 3) + cascadeOffset).coerceIn(0, maxInitialY)
 
         @Suppress("UNUSED_VARIABLE")
         val unusedFocusArg = requiresTextInput
@@ -974,11 +972,11 @@ class FloatingWindowManager(
                         }
                         val metrics = context.resources.displayMetrics
                         val insets = getSystemBarInsets(managed.rootView)
-                        val fullScreenH = getFullScreenHeightPx()
+                        val usableH = getUsableAppHeightPx(managed.rootView)
                         val minX = insets.left
-                        val minY = insets.top
+                        val minY = 0
                         val maxX = (metrics.widthPixels - insets.right - lp.width).coerceAtLeast(minX)
-                        val maxY = (fullScreenH - insets.bottom - lp.height).coerceAtLeast(minY)
+                        val maxY = (usableH - lp.height).coerceAtLeast(minY)
                         val unclampedX = startX + dx.toInt()
                         lastUnclampedX = unclampedX
                         val edgeOverhangPx = (28 * density).toInt()
@@ -1077,11 +1075,11 @@ class FloatingWindowManager(
                     MotionEvent.ACTION_MOVE -> {
                         val metrics = context.resources.displayMetrics
                         val insets = getSystemBarInsets(managed.rootView)
-                        val fullScreenH = getFullScreenHeightPx()
+                        val usableH = getUsableAppHeightPx(managed.rootView)
                         val minW = (210 * density).toInt()
                         val minH = (220 * density).toInt()
                         val maxW = (metrics.widthPixels - insets.right - lp.x - 8).coerceAtLeast(minW)
-                        val maxH = (fullScreenH - insets.bottom - lp.y).coerceAtLeast(minH)
+                        val maxH = (usableH - lp.y).coerceAtLeast(minH)
                         lp.width = (startW + (event.rawX - downRawX).toInt()).coerceIn(minW, maxW)
                         lp.height = (startH + (event.rawY - downRawY).toInt()).coerceIn(minH, maxH)
                         managed.savedBounds.width = lp.width
@@ -1170,6 +1168,33 @@ class FloatingWindowManager(
         return context.resources.displayMetrics.heightPixels.coerceAtLeast(320)
     }
 
+    /**
+     * Exact usable app height strictly between the top status bar and bottom 3-button
+     * navigation bar. Without FLAG_LAYOUT_IN_SCREEN, WindowManager places y = 0 right
+     * below the status bar, so maximized height must equal this usable height to stop
+     * cleanly above the bottom navigation bar.
+     */
+    internal fun getUsableAppHeightPx(anchor: View? = null): Int {
+        val fallbackInsets = getSystemBarInsets(anchor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wmMetrics = runCatching { windowManager.currentWindowMetrics }.getOrNull()
+            if (wmMetrics != null) {
+                val boundsH = wmMetrics.bounds.height()
+                val sysBars = wmMetrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() or
+                        WindowInsets.Type.navigationBars() or
+                        WindowInsets.Type.displayCutout()
+                )
+                val statusTop = maxOf(sysBars.top, fallbackInsets.top)
+                val navBottom = maxOf(sysBars.bottom, fallbackInsets.bottom)
+                val usable = boundsH - statusTop - navBottom
+                if (usable > 0) return usable.coerceAtLeast(320)
+            }
+        }
+        val dmH = context.resources.displayMetrics.heightPixels.coerceAtLeast(320)
+        return (dmH - fallbackInsets.top - fallbackInsets.bottom).coerceAtLeast(320)
+    }
+
     private fun applyInternalImePadding(
         managed: ManagedWindow,
         imeVisible: Boolean,
@@ -1185,18 +1210,19 @@ class FloatingWindowManager(
             0
         }
         val targetBottomPad = if (imeVisible && effectiveImeBottom > 0) {
-            val screenH = getFullScreenHeightPx()
+            val usableH = getUsableAppHeightPx(managed.rootView)
             val sysInsets = getSystemBarInsets(managed.rootView)
             val safeNavBottom = maxOf(sysInsets.bottom, navBottom)
-            val windowTop = if (managed.isMaximized) sysInsets.top else managed.layoutParams.y
+            val windowTop = if (managed.isMaximized) 0 else managed.layoutParams.y.coerceAtLeast(0)
             val rawWindowH = when {
                 managed.layoutParams.height > 0 -> managed.layoutParams.height
                 managed.rootView.height > 0 -> managed.rootView.height
-                else -> (screenH - sysInsets.top - safeNavBottom).coerceAtLeast(320)
+                else -> usableH
             }
-            val windowBottom = (windowTop + rawWindowH).coerceAtMost(screenH - safeNavBottom)
-            val keyboardTop = (screenH - effectiveImeBottom).coerceAtLeast(windowTop)
-            val overlap = (windowBottom - keyboardTop).coerceAtLeast(0)
+            val windowBottom = (windowTop + rawWindowH).coerceAtMost(usableH)
+            val imeAboveNav = (effectiveImeBottom - safeNavBottom).coerceAtLeast(0)
+            val keyboardTopInAppFrame = (usableH - imeAboveNav).coerceAtLeast(windowTop)
+            val overlap = (windowBottom - keyboardTopInAppFrame).coerceAtLeast(0)
             val bottomHandleHeightPx = (24 * density).toInt().coerceAtLeast(1)
             (overlap - bottomHandleHeightPx).coerceAtLeast(0)
         } else {
@@ -1341,8 +1367,8 @@ class FloatingWindowManager(
     }
 
     fun toggleMaximize(managed: ManagedWindow) {
-        val fullScreenH = getFullScreenHeightPx()
         val insets = getSystemBarInsets(managed.rootView)
+        val usableH = getUsableAppHeightPx(managed.rootView)
         val lp = managed.layoutParams
         managed.isKeyboardShifted = false
         if (!managed.isMaximized) {
@@ -1350,12 +1376,11 @@ class FloatingWindowManager(
             managed.savedBounds.y = lp.y
             managed.savedBounds.width = lp.width
             managed.savedBounds.height = lp.height
-            val statusBarH = insets.top
-            val navBarH = insets.bottom
+            // FLAG_LAYOUT_IN_SCREEN is omitted, so y = 0 already sits flush below the top status bar.
             lp.x = 0
-            lp.y = statusBarH
+            lp.y = 0
             lp.width = WindowManager.LayoutParams.MATCH_PARENT
-            lp.height = (fullScreenH - statusBarH - navBarH).coerceAtLeast(320)
+            lp.height = usableH
             managed.isMaximized = true
         } else {
             lp.x = managed.savedBounds.x
@@ -1384,18 +1409,15 @@ class FloatingWindowManager(
     }
 
     fun toggleFullscreen(managed: ManagedWindow) {
-        val fullScreenH = getFullScreenHeightPx()
         val insets = getSystemBarInsets(managed.rootView)
+        val usableH = getUsableAppHeightPx(managed.rootView)
         val lp = managed.layoutParams
         managed.isKeyboardShifted = false
-        val statusBarH = insets.top
-        val navBarH = insets.bottom
-        val scrH = (fullScreenH - statusBarH - navBarH).coerceAtLeast(320)
         val alreadyFull = managed.isMaximized &&
             lp.x == 0 &&
-            lp.y == statusBarH &&
+            lp.y == 0 &&
             lp.width == WindowManager.LayoutParams.MATCH_PARENT &&
-            lp.height >= scrH
+            lp.height >= usableH
         if (!alreadyFull) {
             if (!managed.isMaximized) {
                 managed.savedBounds.x = lp.x
@@ -1403,10 +1425,11 @@ class FloatingWindowManager(
                 managed.savedBounds.width = lp.width
                 managed.savedBounds.height = lp.height
             }
+            // FLAG_LAYOUT_IN_SCREEN is omitted, so y = 0 already sits flush below the top status bar.
             lp.x = 0
-            lp.y = statusBarH
+            lp.y = 0
             lp.width = WindowManager.LayoutParams.MATCH_PARENT
-            lp.height = scrH
+            lp.height = usableH
             managed.isMaximized = true
         } else {
             lp.x = managed.savedBounds.x
