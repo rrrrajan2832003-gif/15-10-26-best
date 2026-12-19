@@ -162,8 +162,8 @@ class SmartDotSeventeenUpgradesTest {
             fwm.ensureInputFocusFlags(win)
             assertEquals("Redundant ensureInputFocusFlags must not call updateViewLayout", 0, updateCount)
 
-            // Maximizing uses MATCH_PARENT width and SOFT_INPUT_ADJUST_NOTHING with a single updateViewLayout
-            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, win.layoutParams.softInputMode)
+            // Maximizing uses MATCH_PARENT width and SOFT_INPUT_ADJUST_RESIZE with a single updateViewLayout
+            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE, win.layoutParams.softInputMode)
             fwm.toggleMaximize(win)
             assertEquals(WindowManager.LayoutParams.MATCH_PARENT, win.layoutParams.width)
             assertEquals("Maximize must trigger exactly one updateViewLayout", 1, updateCount)

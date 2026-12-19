@@ -1445,9 +1445,11 @@ class SmartDotTwentyNineUpgradesTest {
             assertTrue((aiWin.layoutParams.flags and WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH) != 0)
             @Suppress("DEPRECATION")
             assertEquals(0, aiWin.rootView.systemUiVisibility and (View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE))
-            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, aiWin.layoutParams.softInputMode)
+            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE, aiWin.layoutParams.softInputMode)
             assertEquals(
-                android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars(),
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars() or
+                    android.view.WindowInsets.Type.ime(),
                 aiWin.layoutParams.fitInsetsTypes
             )
             val usableH = fwm.getUsableAppHeightPx(aiWin.rootView)
@@ -1456,7 +1458,7 @@ class SmartDotTwentyNineUpgradesTest {
             assertEquals("Maximized height must match exact usable height between status bar and nav bar", usableH, aiWin.layoutParams.height)
             assertTrue("Window bottom must sit strictly within usable app height", aiWin.layoutParams.y + aiWin.layoutParams.height <= usableH)
 
-            // Verify ZERO WindowManager.updateViewLayout calls during keyboard open/close (uses internal contentHost padding)
+            // Verify ZERO WindowManager.updateViewLayout calls during keyboard open/close
             var imeUpdateCount = 0
             val countingWm = java.lang.reflect.Proxy.newProxyInstance(
                 WindowManager::class.java.classLoader,
@@ -1472,14 +1474,39 @@ class SmartDotTwentyNineUpgradesTest {
             val lockedY = aiWin.layoutParams.y
             val lockedH = aiWin.layoutParams.height
             try {
-                aiWin.cachedImeBottomPx = 650
+                // Case 1: Native resize already handled (window-relative imeBottom == 0) -> no double-padding
                 fwm.handleKeyboardVisibilityChanged(aiWin, imeVisible = true)
                 assertEquals("Opening keyboard must NEVER call updateViewLayout", 0, imeUpdateCount)
                 assertEquals(lockedY, aiWin.layoutParams.y)
                 assertEquals(lockedH, aiWin.layoutParams.height)
-                assertTrue("Internal contentHost bottom padding must clear keyboard", aiWin.contentHost.paddingBottom > 0)
+                assertEquals("No double-padding when WindowManager already resized window", 0, aiWin.contentHost.paddingBottom)
 
-                fwm.handleKeyboardVisibilityChanged(aiWin, imeVisible = false)
+                // Case 2: Unresized window overlap (window-relative imeBottom == 480) -> exact overlap padded & IME consumed
+                val imeInsets = androidx.core.view.WindowInsetsCompat.Builder()
+                    .setInsets(
+                        androidx.core.view.WindowInsetsCompat.Type.ime(),
+                        androidx.core.graphics.Insets.of(0, 0, 0, 480)
+                    )
+                    .setVisible(androidx.core.view.WindowInsetsCompat.Type.ime(), true)
+                    .build()
+                val dispatched = androidx.core.view.ViewCompat.dispatchApplyWindowInsets(aiWin.rootView, imeInsets)
+                assertEquals("Exact window-relative IME overlap must be padded without subtracting nav bar", 480, aiWin.contentHost.paddingBottom)
+                assertEquals(
+                    "IME inset must be consumed after padding contentHost so WebView does not double-pad",
+                    0,
+                    dispatched.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+                )
+                assertEquals("Inset callback must NEVER call updateViewLayout", 0, imeUpdateCount)
+
+                // Case 3: Keyboard closes -> padding resets cleanly to 0
+                val closedInsets = androidx.core.view.WindowInsetsCompat.Builder()
+                    .setInsets(
+                        androidx.core.view.WindowInsetsCompat.Type.ime(),
+                        androidx.core.graphics.Insets.NONE
+                    )
+                    .setVisible(androidx.core.view.WindowInsetsCompat.Type.ime(), false)
+                    .build()
+                androidx.core.view.ViewCompat.dispatchApplyWindowInsets(aiWin.rootView, closedInsets)
                 assertEquals("Closing keyboard must NEVER call updateViewLayout", 0, imeUpdateCount)
                 assertEquals(lockedY, aiWin.layoutParams.y)
                 assertEquals(lockedH, aiWin.layoutParams.height)
