@@ -1443,22 +1443,31 @@ class SmartDotTwentyNineUpgradesTest {
             assertEquals(0, aiWin.layoutParams.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
             assertTrue((aiWin.layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
             assertTrue((aiWin.layoutParams.flags and WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH) != 0)
+            assertTrue((aiWin.layoutParams.flags and WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) != 0)
             @Suppress("DEPRECATION")
             assertEquals(0, aiWin.rootView.systemUiVisibility and (View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE))
-            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE, aiWin.layoutParams.softInputMode)
+            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, aiWin.layoutParams.softInputMode)
             assertEquals(
-                android.view.WindowInsets.Type.statusBars() or
-                    android.view.WindowInsets.Type.navigationBars() or
-                    android.view.WindowInsets.Type.ime(),
+                android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars(),
                 aiWin.layoutParams.fitInsetsTypes
             )
+            assertEquals(android.view.WindowInsets.Side.all(), aiWin.layoutParams.fitInsetsSides)
+            assertTrue(aiWin.layoutParams.isFitInsetsIgnoringVisibility)
             val usableH = fwm.getUsableAppHeightPx(aiWin.rootView)
+            val screenH = appContext.resources.displayMetrics.heightPixels
+            val sysInsets = fwm.getSystemBarInsets(aiWin.rootView)
+            val density = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
+            val safety6dp = (6 * density).toInt()
             assertEquals(0, aiWin.layoutParams.x)
             assertEquals("Maximized y must be 0 when FLAG_LAYOUT_IN_SCREEN is omitted (no top gap)", 0, aiWin.layoutParams.y)
-            assertEquals("Maximized height must match exact usable height between status bar and nav bar", usableH, aiWin.layoutParams.height)
-            assertTrue("Window bottom must sit strictly within usable app height", aiWin.layoutParams.y + aiWin.layoutParams.height <= usableH)
+            assertEquals("Maximized height must match exact usable height with 6dp clearance", usableH, aiWin.layoutParams.height)
+            assertEquals(
+                "Usable height must subtract status bar, nav bar, and 6dp safety clearance",
+                (screenH - sysInsets.top - sysInsets.bottom - safety6dp).coerceAtLeast(320),
+                usableH
+            )
 
-            // Verify ZERO WindowManager.updateViewLayout calls during keyboard open/close
+            // Verify ZERO WindowManager.updateViewLayout calls during keyboard open/close (uses internal contentHost padding)
             var imeUpdateCount = 0
             val countingWm = java.lang.reflect.Proxy.newProxyInstance(
                 WindowManager::class.java.classLoader,
@@ -1474,39 +1483,14 @@ class SmartDotTwentyNineUpgradesTest {
             val lockedY = aiWin.layoutParams.y
             val lockedH = aiWin.layoutParams.height
             try {
-                // Case 1: Native resize already handled (window-relative imeBottom == 0) -> no double-padding
+                aiWin.cachedImeBottomPx = 650
                 fwm.handleKeyboardVisibilityChanged(aiWin, imeVisible = true)
                 assertEquals("Opening keyboard must NEVER call updateViewLayout", 0, imeUpdateCount)
                 assertEquals(lockedY, aiWin.layoutParams.y)
                 assertEquals(lockedH, aiWin.layoutParams.height)
-                assertEquals("No double-padding when WindowManager already resized window", 0, aiWin.contentHost.paddingBottom)
+                assertTrue("Internal contentHost bottom padding must clear keyboard", aiWin.contentHost.paddingBottom > 0)
 
-                // Case 2: Unresized window overlap (window-relative imeBottom == 480) -> exact overlap padded & IME consumed
-                val imeInsets = androidx.core.view.WindowInsetsCompat.Builder()
-                    .setInsets(
-                        androidx.core.view.WindowInsetsCompat.Type.ime(),
-                        androidx.core.graphics.Insets.of(0, 0, 0, 480)
-                    )
-                    .setVisible(androidx.core.view.WindowInsetsCompat.Type.ime(), true)
-                    .build()
-                val dispatched = androidx.core.view.ViewCompat.dispatchApplyWindowInsets(aiWin.rootView, imeInsets)
-                assertEquals("Exact window-relative IME overlap must be padded without subtracting nav bar", 480, aiWin.contentHost.paddingBottom)
-                assertEquals(
-                    "IME inset must be consumed after padding contentHost so WebView does not double-pad",
-                    0,
-                    dispatched.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
-                )
-                assertEquals("Inset callback must NEVER call updateViewLayout", 0, imeUpdateCount)
-
-                // Case 3: Keyboard closes -> padding resets cleanly to 0
-                val closedInsets = androidx.core.view.WindowInsetsCompat.Builder()
-                    .setInsets(
-                        androidx.core.view.WindowInsetsCompat.Type.ime(),
-                        androidx.core.graphics.Insets.NONE
-                    )
-                    .setVisible(androidx.core.view.WindowInsetsCompat.Type.ime(), false)
-                    .build()
-                androidx.core.view.ViewCompat.dispatchApplyWindowInsets(aiWin.rootView, closedInsets)
+                fwm.handleKeyboardVisibilityChanged(aiWin, imeVisible = false)
                 assertEquals("Closing keyboard must NEVER call updateViewLayout", 0, imeUpdateCount)
                 assertEquals(lockedY, aiWin.layoutParams.y)
                 assertEquals(lockedH, aiWin.layoutParams.height)

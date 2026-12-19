@@ -117,9 +117,9 @@ class SmartDotEighteenUpgradesTest {
             root.dispatchTouchEvent(MotionEvent.obtain(10L, 30L, MotionEvent.ACTION_UP, edgeX, edgeY + 65f, 0))
             assertTrue("65px bottom swipe down must maximize window", win.isMaximized)
 
-            // In maximized mode, width is MATCH_PARENT, softInputMode is SOFT_INPUT_ADJUST_RESIZE, and no keyboard listener triggers updateViewLayout
+            // In maximized mode, width is MATCH_PARENT, softInputMode is SOFT_INPUT_ADJUST_NOTHING, and no keyboard listener triggers updateViewLayout
             assertEquals(WindowManager.LayoutParams.MATCH_PARENT, win.layoutParams.width)
-            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE, win.layoutParams.softInputMode)
+            assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, win.layoutParams.softInputMode)
             assertEquals(1, updateCount)
             root.requestLayout()
             assertEquals("Layout pass must not trigger extra updateViewLayout calls", 1, updateCount)

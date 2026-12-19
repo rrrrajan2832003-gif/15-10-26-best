@@ -345,10 +345,10 @@ class SmartDotNewUpgradesTest {
             fwm.closeWindow("floating_notes")
             assertFalse("Closing window must remove floating window", fwm.hasWindow("floating_notes"))
 
-            // Reopen and verify SOFT_INPUT_ADJUST_RESIZE + focus flags (zero app-side updateViewLayout jitter)
+            // Reopen and verify SOFT_INPUT_ADJUST_NOTHING + focus flags (zero keyboard resize jitter)
             val win3 = FloatingMiniApps.openFloatingNotes(appContext, fwm, CoroutineScope(SupervisorJob() + Dispatchers.Main), Color.CYAN)!!
             assertEquals(
-                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING,
                 win3.layoutParams.softInputMode
             )
             assertTrue((win3.layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)

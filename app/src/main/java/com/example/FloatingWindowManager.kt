@@ -473,8 +473,7 @@ class FloatingWindowManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            @Suppress("DEPRECATION")
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             applyOverlaySystemBarFlags(this)
             setTitle("SmartDotWindow_$windowId")
         }
@@ -840,10 +839,9 @@ class FloatingWindowManager(
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) || imeBottom > 0
             applySystemBarVisibility(v)
             managed.isImeVisible = imeVisible
-            // Handle keyboard clearance purely inside the content container padding when
-            // WindowManager leaves any remaining overlap between the window frame and the IME.
+            // Handle keyboard clearance purely inside the content container padding.
             // NEVER call windowManager.updateViewLayout(...) from inset callbacks to avoid jitter loops.
-            val appliedPad = applyInternalImePadding(
+            applyInternalImePadding(
                 managed = managed,
                 imeVisible = imeVisible,
                 imeBottom = imeBottom,
@@ -859,13 +857,7 @@ class FloatingWindowManager(
                     }
                 }
             }
-            if (appliedPad > 0) {
-                WindowInsetsCompat.Builder(insets)
-                    .setInsets(WindowInsetsCompat.Type.ime(), androidx.core.graphics.Insets.NONE)
-                    .build()
-            } else {
-                insets
-            }
+            insets
         }
 
         menuBackdrop.setOnClickListener { managed.closeMenu() }
@@ -1042,12 +1034,10 @@ class FloatingWindowManager(
                                         updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
                                     }
                                     if (managed.isImeVisible) {
-                                        val dragRootInsets = ViewCompat.getRootWindowInsets(managed.rootView)
-                                        val dragImeBottom = dragRootInsets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
                                         applyInternalImePadding(
                                             managed = managed,
                                             imeVisible = true,
-                                            imeBottom = dragImeBottom,
+                                            imeBottom = managed.cachedImeBottomPx,
                                             navBottom = insets.bottom
                                         )
                                     }
@@ -1162,13 +1152,13 @@ class FloatingWindowManager(
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN.inv() and
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv()) or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-        @Suppress("DEPRECATION")
-        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+            WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            lp.fitInsetsTypes = WindowInsets.Type.statusBars() or
-                WindowInsets.Type.navigationBars() or
-                WindowInsets.Type.ime()
+            lp.fitInsetsTypes = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+            lp.fitInsetsSides = WindowInsets.Side.all()
+            lp.isFitInsetsIgnoringVisibility = true
         }
         applySystemBarVisibility(anchorView)
     }
@@ -1183,11 +1173,12 @@ class FloatingWindowManager(
 
     /**
      * Exact usable app height strictly between the top status bar and bottom 3-button
-     * navigation bar. Without FLAG_LAYOUT_IN_SCREEN, WindowManager places y = 0 right
-     * below the status bar, so maximized height must equal this usable height to stop
-     * cleanly above the bottom navigation bar.
+     * navigation bar, plus a 6dp bottom safety clearance buffer so the bottom swipe handle
+     * never touches the navigation bar area. Without FLAG_LAYOUT_IN_SCREEN, WindowManager
+     * places y = 0 right below the status bar.
      */
     internal fun getUsableAppHeightPx(anchor: View? = null): Int {
+        val safetyClearancePx = (6 * density).toInt()
         val fallbackInsets = getSystemBarInsets(anchor)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val wmMetrics = runCatching { windowManager.currentWindowMetrics }.getOrNull()
@@ -1200,31 +1191,44 @@ class FloatingWindowManager(
                 )
                 val statusTop = maxOf(sysBars.top, fallbackInsets.top)
                 val navBottom = maxOf(sysBars.bottom, fallbackInsets.bottom)
-                val usable = boundsH - statusTop - navBottom
+                val usable = boundsH - statusTop - navBottom - safetyClearancePx
                 if (usable > 0) return usable.coerceAtLeast(320)
             }
         }
         val dmH = context.resources.displayMetrics.heightPixels.coerceAtLeast(320)
-        return (dmH - fallbackInsets.top - fallbackInsets.bottom).coerceAtLeast(320)
+        return (dmH - fallbackInsets.top - fallbackInsets.bottom - safetyClearancePx).coerceAtLeast(320)
     }
 
     private fun applyInternalImePadding(
         managed: ManagedWindow,
         imeVisible: Boolean,
         imeBottom: Int,
-        @Suppress("UNUSED_PARAMETER") navBottom: Int
-    ): Int {
+        navBottom: Int
+    ) {
         if (imeVisible && imeBottom > 0) {
             managed.cachedImeBottomPx = imeBottom
         }
-        // In Android's WindowInsets dispatch, Type.ime().bottom is already relative to this
-        // window's bottom edge. When WindowManager already shrinks the window via
-        // SOFT_INPUT_ADJUST_RESIZE + fitInsetsTypes(statusBars | navigationBars | ime),
-        // imeBottom is 0 (zero double-padding). If an OEM ROM leaves any overlap between the
-        // window frame and the IME, pad contentHost by that exact remaining overlap without
-        // subtracting navBottom or bottomHandleHeightPx again.
-        val targetBottomPad = if (imeVisible && imeBottom > 0) {
-            imeBottom.coerceAtLeast(0)
+        val effectiveImeBottom = if (imeVisible) {
+            if (imeBottom > 0) imeBottom else managed.cachedImeBottomPx
+        } else {
+            0
+        }
+        val targetBottomPad = if (imeVisible && effectiveImeBottom > 0) {
+            val usableH = getUsableAppHeightPx(managed.rootView)
+            val sysInsets = getSystemBarInsets(managed.rootView)
+            val safeNavBottom = maxOf(sysInsets.bottom, navBottom)
+            val windowTop = if (managed.isMaximized) 0 else managed.layoutParams.y.coerceAtLeast(0)
+            val rawWindowH = when {
+                managed.layoutParams.height > 0 -> managed.layoutParams.height
+                managed.rootView.height > 0 -> managed.rootView.height
+                else -> usableH
+            }
+            val windowBottom = (windowTop + rawWindowH).coerceAtMost(usableH)
+            val imeAboveNav = (effectiveImeBottom - safeNavBottom).coerceAtLeast(0)
+            val keyboardTopInAppFrame = (usableH - imeAboveNav).coerceAtLeast(windowTop)
+            val overlap = (windowBottom - keyboardTopInAppFrame).coerceAtLeast(0)
+            val bottomHandleHeightPx = (24 * density).toInt().coerceAtLeast(1)
+            (overlap - bottomHandleHeightPx).coerceAtLeast(0)
         } else {
             0
         }
@@ -1240,7 +1244,6 @@ class FloatingWindowManager(
         if (host.paddingBottom != targetBottomPad) {
             host.setPadding(host.paddingLeft, host.paddingTop, host.paddingRight, targetBottomPad)
         }
-        return targetBottomPad
     }
 
     private fun scrollActiveWebInputIntoView(managed: ManagedWindow) {
@@ -1400,12 +1403,10 @@ class FloatingWindowManager(
         }
         applyOverlaySystemBarFlags(lp, managed.rootView)
         updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
-        val maxRootInsets = ViewCompat.getRootWindowInsets(managed.rootView)
-        val maxImeBottom = maxRootInsets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
         applyInternalImePadding(
             managed = managed,
             imeVisible = managed.isImeVisible,
-            imeBottom = maxImeBottom,
+            imeBottom = managed.cachedImeBottomPx,
             navBottom = insets.bottom
         )
         onWindowOrderChanged?.invoke()
@@ -1451,12 +1452,10 @@ class FloatingWindowManager(
         }
         applyOverlaySystemBarFlags(lp, managed.rootView)
         updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
-        val fullRootInsets = ViewCompat.getRootWindowInsets(managed.rootView)
-        val fullImeBottom = fullRootInsets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
         applyInternalImePadding(
             managed = managed,
             imeVisible = managed.isImeVisible,
-            imeBottom = fullImeBottom,
+            imeBottom = managed.cachedImeBottomPx,
             navBottom = insets.bottom
         )
         onWindowOrderChanged?.invoke()
