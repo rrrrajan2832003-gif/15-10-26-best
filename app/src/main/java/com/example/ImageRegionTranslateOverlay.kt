@@ -10,10 +10,8 @@ import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -30,6 +28,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.widget.TooltipCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.example.database.ClipEntry
 import com.example.database.SmartDotDatabase
 import kotlinx.coroutines.CoroutineScope
@@ -41,11 +41,11 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
- * Single unified floating card for cropped image region translation:
- * 1. Top section: exact cropped image preview (Bitmap) with zero overlaid mini-boxes.
- * 2. Bottom section (directly below the image inside the same card): complete, unified
- *    Google Translate output (`clients5.google.com/translate_a/t?client=dict-chrome-ex`
- *    with automatic Hindi <-> English detection) alongside compact Copy & Close (X) buttons.
+ * Single unified draggable floating card for cropped image region translation:
+ * - Outer card with rounded border and top-right Copy & Close (X) controls.
+ * - Top inner box: actual cropped image preview (Bitmap) with explicitly calculated height so it always renders visibly.
+ * - Bottom inner box: clean Google Translate output text ONLY (no language-pair labels).
+ * - Smoothly draggable anywhere on screen via top bar, image box, or card background.
  */
 class ImageRegionTranslateOverlay(
     private val context: Context,
@@ -57,7 +57,6 @@ class ImageRegionTranslateOverlay(
 
     private var rootScrim: FrameLayout? = null
     private var cardContainer: LinearLayout? = null
-    private var langBadgeView: TextView? = null
     private var translationTextView: TextView? = null
     private var statusBannerView: TextView? = null
     private var ownedBitmap: Bitmap? = null
@@ -107,6 +106,7 @@ class ImageRegionTranslateOverlay(
 
         val bitmapCopy = croppedBitmap?.takeIf { !it.isRecycled }?.let { bmp ->
             runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                ?: runCatching { bmp.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
         }
         ownedBitmap = bitmapCopy
 
@@ -114,8 +114,11 @@ class ImageRegionTranslateOverlay(
         val screenW = context.resources.displayMetrics.widthPixels.coerceAtLeast((320 * density).toInt())
         val screenH = context.resources.displayMetrics.heightPixels.coerceAtLeast((480 * density).toInt())
         val cardW = (screenW * 0.90f).toInt().coerceIn((240 * density).toInt(), (420 * density).toInt())
+        val cardPadPx = (10 * density).toInt()
+        val innerContentW = (cardW - cardPadPx * 2).coerceAtLeast((180 * density).toInt())
         val maxImageH = (screenH * 0.36f).toInt().coerceAtLeast((120 * density).toInt())
-        val maxTextH = (screenH * 0.30f).toInt().coerceAtLeast((110 * density).toInt())
+        val minImageH = (48 * density).toInt()
+        val maxTextH = (screenH * 0.32f).toInt().coerceAtLeast((100 * density).toInt())
 
         val scrim = object : FrameLayout(context) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -148,14 +151,120 @@ class ImageRegionTranslateOverlay(
             Gravity.CENTER
         )
 
-        // ONE single unified card: top cropped image + bottom Google Translate text (no inner mini-boxes)
+        var dragDownX = 0f
+        var dragDownY = 0f
+        var startTransX = 0f
+        var startTransY = 0f
+        var isDraggingCard = false
+        var touchDownOnButton = false
+        val dragSlopPx = 6f * density
+
+        val touchTargetPx = (44 * density).toInt()
+        lateinit var btnCopyAll: ImageButton
+        lateinit var btnClose: ImageButton
+        lateinit var resultScroll: ScrollView
+
+        fun isTouchInsideView(view: View, rawX: Float, rawY: Float): Boolean {
+            if (view.visibility != View.VISIBLE) return false
+            val loc = IntArray(2)
+            view.getLocationOnScreen(loc)
+            return rawX >= loc[0] && rawX <= loc[0] + view.width &&
+                rawY >= loc[1] && rawY <= loc[1] + view.height
+        }
+
+        // Single unified outer card — draggable smoothly from its top bar, image box, or background
         val cardRadiusPx = 18f * density
-        val card = LinearLayout(context).apply {
+        val card = object : LinearLayout(context) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dragDownX = ev.rawX
+                        dragDownY = ev.rawY
+                        startTransX = popupWrapper.translationX
+                        startTransY = popupWrapper.translationY
+                        isDraggingCard = false
+                        touchDownOnButton = isTouchInsideView(btnCopyAll, ev.rawX, ev.rawY) ||
+                            isTouchInsideView(btnClose, ev.rawX, ev.rawY)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!touchDownOnButton) {
+                            val dx = ev.rawX - dragDownX
+                            val dy = ev.rawY - dragDownY
+                            val startedInsideScroll = isTouchInsideView(resultScroll, dragDownX, dragDownY)
+                            val scrollCanScrollV = resultScroll.canScrollVertically(1) || resultScroll.canScrollVertically(-1)
+                            val allowDragFromScroll = !startedInsideScroll || !scrollCanScrollV || abs(dx) > abs(dy) * 1.2f
+                            if (allowDragFromScroll && (isDraggingCard || abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                                if (!isDraggingCard) {
+                                    isDraggingCard = true
+                                    val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                                    super.dispatchTouchEvent(cancelEv)
+                                    cancelEv.recycle()
+                                }
+                                // Clamp strictly inside visible screen bounds with 8dp margins and system bar insets
+                                val marginPx = 8f * density
+                                val curW = (popupWrapper.width.takeIf { it > 0 } ?: this.width.takeIf { it > 0 } ?: cardW).toFloat()
+                                val curH = (popupWrapper.height.takeIf { it > 0 } ?: this.height.takeIf { it > 0 } ?: this.measuredHeight.takeIf { it > 0 } ?: cardW).toFloat()
+                                var statusBarH = 0
+                                var navBarH = 0
+                                ViewCompat.getRootWindowInsets(scrim)?.let { ri ->
+                                    val sb = ri.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
+                                    val nb = ri.getInsets(WindowInsetsCompat.Type.navigationBars())
+                                    statusBarH = sb.top
+                                    navBarH = nb.bottom
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    runCatching {
+                                        val wi = windowManager.currentWindowMetrics.windowInsets
+                                        val sb = wi.getInsetsIgnoringVisibility(
+                                            android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout()
+                                        )
+                                        val nb = wi.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars())
+                                        statusBarH = maxOf(statusBarH, sb.top)
+                                        navBarH = maxOf(navBarH, nb.bottom)
+                                    }
+                                }
+                                if (statusBarH <= 0) {
+                                    val sid = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+                                    if (sid > 0) statusBarH = runCatching { context.resources.getDimensionPixelSize(sid) }.getOrDefault(0)
+                                }
+                                if (navBarH <= 0) {
+                                    val nid = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+                                    if (nid > 0) navBarH = runCatching { context.resources.getDimensionPixelSize(nid) }.getOrDefault(0)
+                                }
+                                val rootW = scrim.width.takeIf { it > 0 }?.toFloat() ?: screenW.toFloat()
+                                val rootH = scrim.height.takeIf { it > 0 }?.toFloat() ?: screenH.toFloat()
+                                val baseLeft = popupWrapper.left.toFloat()
+                                val baseTop = popupWrapper.top.toFloat()
+                                val minX = marginPx
+                                val maxX = (rootW - curW - marginPx).coerceAtLeast(minX)
+                                val minY = statusBarH.toFloat() + marginPx
+                                val maxY = (rootH - navBarH.toFloat() - curH - marginPx).coerceAtLeast(minY)
+                                val targetX = (baseLeft + startTransX + dx).coerceIn(minX, maxX)
+                                val targetY = (baseTop + startTransY + dy).coerceIn(minY, maxY)
+                                popupWrapper.translationX = targetX - baseLeft
+                                popupWrapper.translationY = targetY - baseTop
+                                return true
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (isDraggingCard) {
+                            isDraggingCard = false
+                            touchDownOnButton = false
+                            return true
+                        }
+                        touchDownOnButton = false
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
             isFocusable = true
             elevation = 16f * density
             clipToOutline = true
+            setPadding(cardPadPx, (4 * density).toInt(), cardPadPx, cardPadPx)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, cardRadiusPx)
@@ -170,81 +279,23 @@ class ImageRegionTranslateOverlay(
             layoutParams = LinearLayout.LayoutParams(cardW, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        // 1. TOP SECTION: Exact cropped image preview (clean, zero inner boxes/pills)
-        val imageHeader = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setBackgroundColor(Color.parseColor("#090E1A"))
-            visibility = if (bitmapCopy != null) View.VISIBLE else View.GONE
-        }
-
-        if (bitmapCopy != null) {
-            val previewImage = ImageView(context).apply {
-                tag = "region_translate_image_preview"
-                setImageBitmap(bitmapCopy)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                adjustViewBounds = true
-                maxHeight = maxImageH
-                contentDescription = "Cropped screen region preview"
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-            imageHeader.addView(previewImage)
-            card.addView(imageHeader)
-
-            // Crisp hairline divider between cropped image and Google Translate output section
-            val divider = View(context).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    (1f * density).toInt().coerceAtLeast(1)
-                )
-                setBackgroundColor(Color.argb(65, 148, 163, 184))
-            }
-            card.addView(divider)
-        }
-
-        // 2. BOTTOM SECTION: Unified Google Translate output + compact Copy & Close (X) controls
-        val bottomSection = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(
-                (14 * density).toInt(),
-                (6 * density).toInt(),
-                (8 * density).toInt(),
-                (14 * density).toInt()
-            )
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val actionBar = LinearLayout(context).apply {
+        // Top-right action bar (Copy & Close X only — ZERO language-pair text)
+        val topActionBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                bottomMargin = (4 * density).toInt()
+            }
         }
 
-        val badge = TextView(context).apply {
-            tag = "region_translate_lang_badge"
-            text = context.getString(R.string.screen_translate_translating)
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(accentColor)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val dragSpacer = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, (32 * density).toInt(), 1f)
         }
-        langBadgeView = badge
 
-        val touchTargetPx = (48 * density).toInt()
-        val btnCopyAll = ImageButton(context).apply {
+        btnCopyAll = ImageButton(context).apply {
             id = R.id.btn_region_translate_copy
             tag = "region_translate_copy_all"
             setImageResource(R.drawable.ic_ocr_copy)
@@ -255,15 +306,17 @@ class ImageRegionTranslateOverlay(
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
             isFocusable = true
-            val pad = (13 * density).toInt()
+            val pad = (11 * density).toInt()
             setPadding(pad, pad, pad, pad)
-            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
+            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx).apply {
+                marginEnd = (2 * density).toInt()
+            }
             setOnClickListener {
                 copyAllTranslatedText(serviceScope)
             }
         }
 
-        val btnClose = ImageButton(context).apply {
+        btnClose = ImageButton(context).apply {
             id = R.id.btn_region_translate_close
             tag = "region_translate_close"
             setImageResource(R.drawable.ic_app_close)
@@ -274,7 +327,7 @@ class ImageRegionTranslateOverlay(
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
             isFocusable = true
-            val pad = (14 * density).toInt()
+            val pad = (12 * density).toInt()
             setPadding(pad, pad, pad, pad)
             layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
             setOnClickListener {
@@ -283,11 +336,81 @@ class ImageRegionTranslateOverlay(
             }
         }
 
-        actionBar.addView(badge)
-        actionBar.addView(btnCopyAll)
-        actionBar.addView(btnClose)
+        topActionBar.addView(dragSpacer)
+        topActionBar.addView(btnCopyAll)
+        topActionBar.addView(btnClose)
+        card.addView(topActionBar)
 
-        val resultScroll = object : ScrollView(context) {
+        val innerCornerPx = 12f * density
+
+        // 1. TOP INNER BOX: Actual cropped image Bitmap with explicit computed height (never collapses to 0)
+        if (bitmapCopy != null) {
+            val bmpW = bitmapCopy.width.coerceAtLeast(1)
+            val bmpH = bitmapCopy.height.coerceAtLeast(1)
+            val imageBoxPad = (4 * density).toInt()
+            val availImgW = (innerContentW - imageBoxPad * 2).coerceAtLeast(64)
+            val scaledH = (bmpH.toFloat() * (availImgW.toFloat() / bmpW.toFloat())).toInt()
+            val displayImgH = scaledH.coerceIn(minImageH, maxImageH)
+
+            val imageInnerBox = FrameLayout(context).apply {
+                clipToOutline = true
+                setPadding(imageBoxPad, imageBoxPad, imageBoxPad, imageBoxPad)
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, innerCornerPx)
+                    }
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = innerCornerPx
+                    setColor(Color.parseColor("#090E1A"))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(60, 148, 163, 184))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (8 * density).toInt()
+                }
+            }
+
+            val previewImage = ImageView(context).apply {
+                tag = "region_translate_image_preview"
+                setImageBitmap(bitmapCopy)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = "Cropped screen region preview"
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    displayImgH,
+                    Gravity.CENTER
+                )
+            }
+            imageInnerBox.addView(previewImage)
+            card.addView(imageInnerBox)
+        }
+
+        // 2. BOTTOM INNER BOX: Clean Google Translate output ONLY (no "Hindi - English" text)
+        val bottomInnerBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (12 * density).toInt(),
+                (10 * density).toInt(),
+                (12 * density).toInt(),
+                (10 * density).toInt()
+            )
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = innerCornerPx
+                setColor(Color.parseColor("#1E293B"))
+                setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(65, 148, 163, 184))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        resultScroll = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val maxSpec = MeasureSpec.makeMeasureSpec(maxTextH, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, maxSpec)
@@ -297,9 +420,7 @@ class ImageRegionTranslateOverlay(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = (6 * density).toInt()
-            }
+            )
         }
 
         val translationText = TextView(context).apply {
@@ -326,52 +447,17 @@ class ImageRegionTranslateOverlay(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (2 * density).toInt()
-                marginEnd = (6 * density).toInt()
-            }
+            )
             visibility = View.VISIBLE
         }
         statusBannerView = statusBanner
 
-        bottomSection.addView(actionBar)
-        bottomSection.addView(statusBanner)
-        bottomSection.addView(resultScroll)
+        bottomInnerBox.addView(statusBanner)
+        bottomInnerBox.addView(resultScroll)
+        card.addView(bottomInnerBox)
 
-        card.addView(bottomSection)
         popupWrapper.addView(card)
         scrim.addView(popupWrapper, wrapperLp)
-
-        // Allow dragging the unified card smoothly by either the cropped image or header bar
-        var dragDownX = 0f
-        var dragDownY = 0f
-        var startTransX = 0f
-        var startTransY = 0f
-        val dragListener = View.OnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragDownX = ev.rawX
-                    dragDownY = ev.rawY
-                    startTransX = popupWrapper.translationX
-                    startTransY = popupWrapper.translationY
-                    false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - dragDownX
-                    val dy = ev.rawY - dragDownY
-                    if (abs(dx) > 4f * density || abs(dy) > 4f * density) {
-                        popupWrapper.translationX = startTransX + dx
-                        popupWrapper.translationY = startTransY + dy
-                        true
-                    } else {
-                        false
-                    }
-                }
-                else -> false
-            }
-        }
-        imageHeader.setOnTouchListener(dragListener)
-        actionBar.setOnTouchListener(dragListener)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -450,7 +536,6 @@ class ImageRegionTranslateOverlay(
             if (token != requestToken || rootScrim == null) return@launch
 
             if (recognizedBlocks.isEmpty()) {
-                langBadgeView?.text = "Region Translate"
                 statusBannerView?.apply {
                     text = context.getString(R.string.cutout_no_text)
                     visibility = View.VISIBLE
@@ -463,11 +548,6 @@ class ImageRegionTranslateOverlay(
                 .joinToString("\n") { it.text.trim() }
                 .trim()
             detectedTargetCode = ScreenTranslateHelper.resolveTargetLanguage(combinedSource)
-            langBadgeView?.text = if (detectedTargetCode == "en") {
-                "HI → EN • Google Translate"
-            } else {
-                "EN → HI • Google Translate"
-            }
 
             val helper = translateHelperProvider()
             val unifiedResult = try {
@@ -498,18 +578,12 @@ class ImageRegionTranslateOverlay(
                         result = unifiedResult
                     )
                 )
-                langBadgeView?.text = if (detectedTargetCode == "en") {
-                    "Hindi → English"
-                } else {
-                    "Auto → Hindi"
-                }
                 statusBannerView?.visibility = View.GONE
                 translationTextView?.apply {
                     text = finalTranslated
                     visibility = View.VISIBLE
                 }
             } else {
-                // Fallback to batch helper if single online request failed or test mocked batch only
                 val batchFallback = try {
                     helper.translateLinesBatchOnlineOnly(recognizedBlocks)
                 } catch (e: Exception) {
@@ -522,18 +596,12 @@ class ImageRegionTranslateOverlay(
                         .map { it.result.translatedText.trim() }
                         .filter { it.isNotEmpty() }
                         .joinToString("\n")
-                    langBadgeView?.text = if (detectedTargetCode == "en") {
-                        "Hindi → English"
-                    } else {
-                        "Auto → Hindi"
-                    }
                     statusBannerView?.visibility = View.GONE
                     translationTextView?.apply {
                         text = currentTranslatedText
                         visibility = View.VISIBLE
                     }
                 } else {
-                    langBadgeView?.text = "Region Translate"
                     statusBannerView?.apply {
                         text = "Translation failed. Check internet connection."
                         visibility = View.VISIBLE
@@ -582,7 +650,6 @@ class ImageRegionTranslateOverlay(
         }
         rootScrim = null
         cardContainer = null
-        langBadgeView = null
         translationTextView = null
         statusBannerView = null
         currentTranslatedText = ""

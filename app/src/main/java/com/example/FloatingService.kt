@@ -75,6 +75,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -1094,9 +1095,10 @@ class FloatingService : Service() {
             val activeAccentColor = cachedAccentColorInt
             val iconPackStyle = cachedIconPackStyle
 
-            // Configure Menu Card container: hardware-accelerated + strictly consumes clicks inside bounds
+            // Configure Menu Card container: use window's native hardware pipeline (avoid offscreen LAYER_TYPE_HARDWARE
+            // stalling SurfaceSyncGroup inside PopupWindow) + strictly consume clicks inside bounds
             val container = popupView.findViewById<LinearLayout>(R.id.ll_popup_container)
-            container.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            container.setLayerType(View.LAYER_TYPE_NONE, null)
             container.isClickable = true
             container.isFocusable = true
             container.setOnClickListener {
@@ -1203,7 +1205,10 @@ class FloatingService : Service() {
                 popupWindow.windowLayoutType = WindowManager.LayoutParams.TYPE_PHONE
             }
 
-            popupWindow.isClippingEnabled = false
+            popupWindow.isClippingEnabled = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                popupWindow.isAttachedInDecor = false
+            }
             popupWindow.isOutsideTouchable = false
             popupWindow.isFocusable = true
             popupWindow.inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
@@ -1285,10 +1290,14 @@ class FloatingService : Service() {
             popupWindow.showAtLocation(anchorToken, Gravity.TOP or Gravity.START, 0, 0)
 
             if (animDurationMs > 0L) {
-                container.animate()
-                    .alpha(1f)
-                    .setDuration(animDurationMs)
-                    .start()
+                container.post {
+                    if (activePopupWindow === popupWindow) {
+                        container.animate()
+                            .alpha(1f)
+                            .setDuration(animDurationMs)
+                            .start()
+                    }
+                }
             }
 
             // 36dp x 36dp bottom-right corner resize handle for Shortcuts Menu
@@ -3088,9 +3097,7 @@ class FloatingService : Service() {
         currentDensity: Float
     ) {
         container.tag = "popup_panel_$iconPackStyle"
-        if (iconPackStyle == "Neo Glow") {
-            container.setLayerType(View.LAYER_TYPE_NONE, null)
-        }
+        container.setLayerType(View.LAYER_TYPE_NONE, null)
         val useCustomAccent = cachedApplyCustomAccentColor
         container.background = PanelIconStyleHelper.buildPanelBackground(
             style = iconPackStyle,
@@ -3328,8 +3335,11 @@ class FloatingService : Service() {
         // Reactive DB collect streaming updates right inside active popup session scope
         val flowJob = popupSessionJob ?: serviceScope.coroutineContext[Job]
         serviceScope.launch(flowJob ?: Dispatchers.Main) {
-            SmartDotDatabase.getDatabase(this@FloatingService).smartDotDao().getAllClipsFlow()
+            val db = withContext(Dispatchers.IO) { SmartDotDatabase.getDatabase(this@FloatingService) }
+            db.smartDotDao().getAllClipsFlow()
+                .flowOn(Dispatchers.IO)
                 .collectLatest { clipList ->
+                    if (activePopupWindow?.contentView == null) return@collectLatest
                     scrollerContainer.removeAllViews()
                     if (clipList.isEmpty()) {
                         val emptyText = TextView(this@FloatingService).apply {
@@ -3712,8 +3722,11 @@ class FloatingService : Service() {
         // Handle streaming DB updates
         val flowJob = popupSessionJob ?: serviceScope.coroutineContext[Job]
         serviceScope.launch(flowJob ?: Dispatchers.Main) {
-            SmartDotDatabase.getDatabase(this@FloatingService).smartDotDao().getAllNotesFlow()
+            val db = withContext(Dispatchers.IO) { SmartDotDatabase.getDatabase(this@FloatingService) }
+            db.smartDotDao().getAllNotesFlow()
+                .flowOn(Dispatchers.IO)
                 .collectLatest { notesList ->
+                    if (activePopupWindow?.contentView == null) return@collectLatest
                     notesScroller.removeAllViews()
                     if (notesList.isEmpty()) {
                         val emptyText = TextView(this@FloatingService).apply {

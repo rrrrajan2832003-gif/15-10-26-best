@@ -474,6 +474,8 @@ class FloatingWindowManager(
             clipToOutline = true
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             bottomSwipeThresholdPx = 22f * density
+            diagonalShrinkThresholdPx = 22f * density
+            bottomLeftCornerZonePx = 48f * density
             minClickSlopPx = 8f * density
             bottomEdgeZoneHeightPx = 28f * density
             excludedRightCornerPx = 36f * density
@@ -515,17 +517,17 @@ class FloatingWindowManager(
                     false
                 }
             }
+            setPadding(0, 0, 0, 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 16f * density
-                setColor(Color.parseColor("#161822"))
-                setStroke((1.5f * density).toInt().coerceAtLeast(1), accentColor)
+                cornerRadius = 14f * density
+                setColor(Color.WHITE)
             }
             elevation = 14f * density
         }
 
-        // 1. Ultra-slim 24dp Top Title Bar: [☰] [Icon] [Title]   [_] [□] [✕]
-        val headerHeightPx = (24 * density).toInt().coerceAtLeast(24)
+        // 1. Top Title Bar: [☰] [Icon] [Title]   [_] [□] [✕] (edge-to-edge on top/left/right, no black border)
+        val headerHeightPx = (34 * density).toInt().coerceAtLeast(34)
         val titleBar = LinearLayout(context).apply {
             tag = "fw_title_bar_$windowId"
             orientation = LinearLayout.HORIZONTAL
@@ -534,10 +536,10 @@ class FloatingWindowManager(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 headerHeightPx
             )
-            setPadding((3 * density).toInt(), 0, (3 * density).toInt(), 0)
+            setPadding((2 * density).toInt(), 0, (4 * density).toInt(), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                val r = 13f * density
+                val r = 14f * density
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
                 setColor(accentColor)
             }
@@ -548,11 +550,12 @@ class FloatingWindowManager(
         val btnMenu = TextView(context).apply {
             tag = "fw_btn_menu_$windowId"
             text = "☰"
-            textSize = 11.5f
+            textSize = 17f
+            setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             setTextColor(headerTextColor)
             contentDescription = "Menu $title"
-            layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (24 * density).toInt()).apply {
+            layoutParams = LinearLayout.LayoutParams((34 * density).toInt(), (34 * density).toInt()).apply {
                 marginEnd = (2 * density).toInt()
             }
         }
@@ -577,15 +580,20 @@ class FloatingWindowManager(
             ellipsize = TextUtils.TruncateAt.END
         }
 
-        fun createChromeBtn(symbol: String, btnTag: String, desc: String): ImageButton {
-            val sizePx = (24 * density).toInt()
+        fun createChromeBtn(symbol: String, btnTag: String, desc: String, marginEndDp: Int): ImageButton {
+            val sizePx = (32 * density).toInt()
+            val padPx = (7 * density).toInt() // 32 - 14 = 18dp inner icon
             return ImageButton(context).apply {
                 tag = btnTag
                 contentDescription = desc
-                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
+                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                    if (marginEndDp > 0) {
+                        marginEnd = (marginEndDp * density).toInt()
+                    }
+                }
                 setBackgroundColor(Color.TRANSPARENT)
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                setPadding((4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(padPx, padPx, padPx, padPx)
                 setColorFilter(headerTextColor, PorterDuff.Mode.SRC_IN)
                 val res = when (symbol) {
                     "min" -> R.drawable.ic_fw_minimize
@@ -607,9 +615,9 @@ class FloatingWindowManager(
             )
         }
 
-        val btnMinimize = createChromeBtn("min", "fw_btn_minimize_$windowId", "Minimize $title")
-        val btnMaximize = createChromeBtn("max", "fw_btn_maximize_$windowId", "Maximize or restore $title")
-        val btnClose = createChromeBtn("close", "fw_btn_close_$windowId", "Close $title")
+        val btnMinimize = createChromeBtn("min", "fw_btn_minimize_$windowId", "Minimize $title", marginEndDp = 6)
+        val btnMaximize = createChromeBtn("max", "fw_btn_maximize_$windowId", "Maximize or restore $title", marginEndDp = 6)
+        val btnClose = createChromeBtn("close", "fw_btn_close_$windowId", "Close $title", marginEndDp = 0)
 
         titleBar.addView(btnMenu)
         titleBar.addView(iconView)
@@ -631,7 +639,7 @@ class FloatingWindowManager(
         val bottomHandleHeightPx = (14 * density).toInt().coerceAtLeast(1)
         val contentHost = FrameLayout(context).apply {
             tag = "fw_content_$windowId"
-            setBackgroundColor(Color.parseColor("#161822"))
+            setBackgroundColor(Color.WHITE)
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -774,7 +782,12 @@ class FloatingWindowManager(
         val bottomHandleBar = FrameLayout(context).apply {
             tag = "fw_bottom_handle_$windowId"
             contentDescription = "Swipe up to close or down to maximize $title"
-            setBackgroundColor(Color.TRANSPARENT)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                val r = 14f * density
+                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r)
+                setColor(Color.parseColor("#161822"))
+            }
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -888,43 +901,30 @@ class FloatingWindowManager(
         btnMinimize.setOnClickListener { minimizeToBubble(managed) }
         btnMaximize.setOnClickListener { toggleMaximize(managed) }
 
-        // Title Bar Drag-to-Move (smooth single-motion edge minimize on drag OR flick to left/right edge)
+        // Title Bar Drag-to-Move (requires intentional >=48dp overhang past left/right edge to minimize)
         titleBar.setOnTouchListener(object : View.OnTouchListener {
             private var startX = 0
             private var startY = 0
             private var downRawX = 0f
             private var downRawY = 0f
             private var moved = false
-            private var minimizedThisDrag = false
-            private var tracker: VelocityTracker? = null
-            private val edgeDockMarginPx = (36 * density).toInt()
-            private val liveEdgeTouchPx = 16f * density
-            private val flickMinVelocityPx = 750f * density
-
-            private fun obtainRawEvent(ev: MotionEvent): MotionEvent =
-                MotionEvent.obtain(ev).apply { setLocation(ev.rawX, ev.rawY) }
-
-            private fun cleanupTracker() {
-                tracker?.recycle()
-                tracker = null
-            }
+            private var rawTargetX = 0
+            private val minEdgeOverhangPx = (48 * density).toInt()
+            private val maxVisualOverhangPx = (120 * density).toInt()
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = lp.x
                         startY = lp.y
+                        rawTargetX = lp.x
                         downRawX = event.rawX
                         downRawY = event.rawY
                         moved = false
-                        minimizedThisDrag = false
-                        cleanupTracker()
-                        tracker = VelocityTracker.obtain()?.also { it.addMovement(obtainRawEvent(event)) }
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (minimizedThisDrag || managed.isMaximized) return true
-                        tracker?.addMovement(obtainRawEvent(event))
+                        if (managed.isMaximized) return true
                         val dx = event.rawX - downRawX
                         val dy = event.rawY - downRawY
                         if (abs(dx) > 5 * density || abs(dy) > 5 * density) {
@@ -932,52 +932,58 @@ class FloatingWindowManager(
                         }
                         val metrics = context.resources.displayMetrics
                         val screenW = metrics.widthPixels
-                        if (moved && event.rawX <= liveEdgeTouchPx && dx < -32f * density) {
-                            minimizedThisDrag = true
-                            cleanupTracker()
-                            minimizeToBubble(managed, EdgeDockSide.LEFT)
-                            return true
-                        }
-                        if (moved && event.rawX >= screenW - liveEdgeTouchPx && dx > 32f * density) {
-                            minimizedThisDrag = true
-                            cleanupTracker()
-                            minimizeToBubble(managed, EdgeDockSide.RIGHT)
-                            return true
-                        }
                         val insets = getSystemBarInsets(managed.rootView)
-                        val minX = insets.left
+                        rawTargetX = startX + dx.toInt()
+                        val dragMinX = insets.left - maxVisualOverhangPx
+                        val dragMaxX = (screenW - insets.right - lp.width + maxVisualOverhangPx)
+                            .coerceAtLeast(insets.left)
                         val minY = insets.top
-                        val maxX = (screenW - insets.right - lp.width).coerceAtLeast(minX)
                         val maxY = (metrics.heightPixels - insets.bottom - lp.height).coerceAtLeast(minY)
-                        lp.x = (startX + dx.toInt()).coerceIn(minX, maxX)
+                        lp.x = rawTargetX.coerceIn(dragMinX, dragMaxX)
                         lp.y = (startY + dy.toInt()).coerceIn(minY, maxY)
-                        managed.savedBounds.x = lp.x
+                        managed.savedBounds.x = lp.x.coerceIn(
+                            insets.left,
+                            (screenW - insets.right - lp.width).coerceAtLeast(insets.left)
+                        )
                         managed.savedBounds.y = lp.y
                         updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
                         return true
                     }
                     MotionEvent.ACTION_UP -> {
-                        val dx = event.rawX - downRawX
-                        val vx = tracker?.let { vt ->
-                            vt.addMovement(obtainRawEvent(event))
-                            vt.computeCurrentVelocity(1000)
-                            vt.xVelocity
-                        } ?: 0f
-                        cleanupTracker()
-                        if (!minimizedThisDrag && moved && !managed.isMaximized) {
-                            val screenW = context.resources.displayMetrics.widthPixels
-                            val flickLeft = vx < -flickMinVelocityPx && dx < -28f * density
-                            val flickRight = vx > flickMinVelocityPx && dx > 28f * density
-                            if (lp.x <= edgeDockMarginPx || event.rawX <= 36f * density || flickLeft) {
+                        if (moved && !managed.isMaximized) {
+                            val metrics = context.resources.displayMetrics
+                            val screenW = metrics.widthPixels
+                            val insets = getSystemBarInsets(managed.rootView)
+                            if (rawTargetX <= insets.left - minEdgeOverhangPx) {
                                 minimizeToBubble(managed, EdgeDockSide.LEFT)
-                            } else if (lp.x + lp.width >= screenW - edgeDockMarginPx || event.rawX >= screenW - 36f * density || flickRight) {
+                            } else if (rawTargetX + lp.width >= screenW - insets.right + minEdgeOverhangPx) {
                                 minimizeToBubble(managed, EdgeDockSide.RIGHT)
+                            } else {
+                                val clampMinX = insets.left
+                                val clampMaxX = (screenW - insets.right - lp.width).coerceAtLeast(clampMinX)
+                                val clampedX = lp.x.coerceIn(clampMinX, clampMaxX)
+                                if (lp.x != clampedX) {
+                                    lp.x = clampedX
+                                    managed.savedBounds.x = clampedX
+                                    updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
+                                }
                             }
                         }
                         return true
                     }
                     MotionEvent.ACTION_CANCEL -> {
-                        cleanupTracker()
+                        if (!managed.isMaximized) {
+                            val screenW = context.resources.displayMetrics.widthPixels
+                            val insets = getSystemBarInsets(managed.rootView)
+                            val clampMinX = insets.left
+                            val clampMaxX = (screenW - insets.right - lp.width).coerceAtLeast(clampMinX)
+                            val clampedX = lp.x.coerceIn(clampMinX, clampMaxX)
+                            if (lp.x != clampedX) {
+                                lp.x = clampedX
+                                managed.savedBounds.x = clampedX
+                                updateWindowLayoutIfChanged(managed, minDeltaPx = 0)
+                            }
+                        }
                         return true
                     }
                 }

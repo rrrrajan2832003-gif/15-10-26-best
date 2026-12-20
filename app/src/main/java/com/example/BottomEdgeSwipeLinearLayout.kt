@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * Ultra-smooth edge & restore gesture container used by all floating windows and the Floating Shortcuts popup:
@@ -31,10 +32,10 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
     var bottomSwipeThresholdPx: Float = 22f * density
     var horizontalRestoreThresholdPx: Float = 72f * density
     var horizontalMaxVerticalDriftPx: Float = 50f * density
-    var diagonalShrinkThresholdPx: Float = 36f * density
+    var diagonalShrinkThresholdPx: Float = 22f * density
     var minClickSlopPx: Float = 8f * density
     var bottomEdgeZoneHeightPx: Float = 28f * density
-    var bottomLeftCornerZonePx: Float = 40f * density
+    var bottomLeftCornerZonePx: Float = 48f * density
     var excludedRightCornerPx: Float = 36f * density
     var bottomFlickVelocityThresholdPx: Float = 420f * density
 
@@ -112,6 +113,9 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                     downRawY = ev.rawY
 
                     if (armedBottomBand || armedBottomLeftCorner) {
+                        if (armedBottomLeftCorner) {
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
                         recycleVelocityTracker()
                         velocityTracker = VelocityTracker.obtain()?.also { it.addMovement(rawScreenEvent(ev)) }
                     }
@@ -121,19 +125,28 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                         velocityTracker?.addMovement(rawScreenEvent(ev))
                         val dy = ev.rawY - downRawY
                         val dx = ev.rawX - downRawX
+                        val dist = hypot(dx, dy)
 
-                        // Cancel child WebView/scroll tracking early so it cannot steal our bottom-edge swipe
-                        if (!childrenCanceledForSwipe && abs(dy) >= minClickSlopPx && abs(dy) > abs(dx) * 0.8f) {
+                        // Cancel child WebView/scroll tracking immediately for bottom-left diagonal shrink OR vertical bottom-edge swipe
+                        val startingDiagonalShrink = armedBottomLeftCorner &&
+                            dx > minClickSlopPx * 0.5f &&
+                            dy < -minClickSlopPx * 0.5f
+                        val startingVerticalSwipe = armedBottomBand &&
+                            abs(dy) >= minClickSlopPx &&
+                            abs(dy) > abs(dx) * 0.8f
+                        if (!childrenCanceledForSwipe && (startingDiagonalShrink || startingVerticalSwipe)) {
                             childrenCanceledForSwipe = true
                             parent?.requestDisallowInterceptTouchEvent(true)
                             sendCancelToChildren(ev)
                         }
 
-                        // 1. Bottom-left diagonal shrink to mini edge bubble
-                        if (armedBottomLeftCorner &&
-                            dx > diagonalShrinkThresholdPx &&
-                            dy < -diagonalShrinkThresholdPx
-                        ) {
+                        // 1. Bottom-left diagonal shrink to mini edge bubble (instant 22dp trigger)
+                        val diagonalTriggered = armedBottomLeftCorner && (
+                            (dx >= diagonalShrinkThresholdPx && dy <= -diagonalShrinkThresholdPx * 0.65f) ||
+                                (dy <= -diagonalShrinkThresholdPx && dx >= diagonalShrinkThresholdPx * 0.65f) ||
+                                (dist >= diagonalShrinkThresholdPx * 1.2f && dx > 10f * density && dy < -10f * density)
+                            )
+                        if (diagonalTriggered) {
                             handled = true
                             disarmAll()
                             onBottomLeftDiagonalShrink?.invoke()
@@ -144,7 +157,8 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                         }
 
                         // 2. Bottom edge vertical swipe up (close) / down (maximize) — effortless 22dp trigger
-                        val waitingForDiagonal = armedBottomLeftCorner && dx > 16f * density && dy < 0f
+                        // Keep close gesture from hijacking an inward/up-right diagonal shrink started in bottom-left 48dp corner
+                        val waitingForDiagonal = armedBottomLeftCorner && dx > 6f * density && dy < 0f
                         if (armedBottomBand &&
                             !waitingForDiagonal &&
                             abs(dy) >= minClickSlopPx &&
@@ -174,20 +188,32 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                 MotionEvent.ACTION_UP -> {
                     val wasHandled = handled
                     val wasArmedBottom = armedBottomBand
+                    val wasArmedCorner = armedBottomLeftCorner
                     val dy = ev.rawY - downRawY
                     val dx = ev.rawX - downRawX
-                    val vy = velocityTracker?.let { vt ->
+                    val (vx, vy) = velocityTracker?.let { vt ->
                         vt.addMovement(rawScreenEvent(ev))
                         vt.computeCurrentVelocity(1000)
-                        vt.yVelocity
-                    } ?: 0f
+                        vt.xVelocity to vt.yVelocity
+                    } ?: (0f to 0f)
                     disarmAll()
 
                     if (wasHandled) {
                         return true
                     }
 
-                    // Support crisp, short fast flicks on the bottom handle on the very first swipe
+                    // Support crisp, short fast diagonal flicks from bottom-left 48dp corner
+                    if (wasArmedCorner &&
+                        dx >= 12f * density &&
+                        dy <= -12f * density &&
+                        hypot(vx, vy) >= bottomFlickVelocityThresholdPx &&
+                        onBottomLeftDiagonalShrink != null
+                    ) {
+                        onBottomLeftDiagonalShrink?.invoke()
+                        return true
+                    }
+
+                    // Support crisp, short fast vertical flicks on the bottom handle on the very first swipe
                     if (wasArmedBottom &&
                         abs(dy) >= 12f * density &&
                         abs(vy) >= bottomFlickVelocityThresholdPx &&
