@@ -91,4 +91,12 @@
     <string name="floating_window_title_gmail">Gmail</string>
     <string name="floating_window_title_music">Music &amp; Voice</string>
     <string name="floating_window_title_gallery">Photos &amp; Videos</string>
+    <string name="floating_window_title_facebook_1">Facebook 1</string>
+    <string name="floating_window_title_facebook_2">Facebook 2</string>
+    <string name="floating_window_title_facebook_3">Facebook 3</string>
+    <string name="floating_window_title_voice_link_text">Voice / Link / Video to Text</string>
+    <string name="floating_window_title_payment_history">Payment History</string>
+    <string name="floating_window_title_app_usage">App Usage History</string>
+    <string name="floating_window_title_long_screenshot">Long Screenshot</string>
+    <string name="shortcut_one_click_vpn">One-Click VPN</string>
 </resources>

@@ -40,9 +40,12 @@ object ClipboardSyncHelper {
         scope: CoroutineScope,
         requireTimestampChange: Boolean = false,
         bypassTimestampDedupe: Boolean = false,
+        userTriggered: Boolean = false,
         shouldSkipEcho: ((String) -> Boolean)? = null
     ): Boolean {
-        if (clipboardManager == null) return false
+        // Never auto-read primaryClip in background/on-launch/on-menu-open to prevent
+        // Android 12+ "pasted from your clipboard" system toast. Only read when user taps Paste.
+        if (!userTriggered || clipboardManager == null) return false
 
         val clipTimestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching { clipboardManager.primaryClipDescription?.timestamp ?: -1L }.getOrDefault(-1L)

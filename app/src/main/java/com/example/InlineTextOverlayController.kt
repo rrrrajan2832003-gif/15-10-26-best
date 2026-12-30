@@ -485,14 +485,8 @@ class InlineTextOverlayController(
 
         val questionInputBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10f * density
-            if (isLightPanel) {
-                setColor(Color.parseColor("#F1F5F9"))
-                setStroke((1f * density).toInt(), Color.parseColor("#CBD5E1"))
-            } else {
-                setColor(Color.argb(235, 30, 41, 59))
-                setStroke((1f * density).toInt(), Color.argb(120, 100, 116, 139))
-            }
+            cornerRadius = 0f
+            setColor(Color.TRANSPARENT)
         }
         PanelIconStyleHelper.styleInlineOverlayContainers(
             context = context,
@@ -527,7 +521,8 @@ class InlineTextOverlayController(
         cutoutBrowserAiRow.background = questionInputBg.constantState?.newDrawable()?.mutate() ?: questionInputBg
 
         fun styleClearButton(btn: ImageButton?, hasText: Boolean) {
-            btn?.alpha = if (hasText) 1f else 0.72f
+            btn?.isEnabled = true
+            btn?.alpha = 1f
         }
         styleClearButton(btnWordBrowserAiClear, !etWordBrowserAiQuestion.text.isNullOrEmpty())
         styleClearButton(btnCutoutBrowserAiClear, !etCutoutBrowserAiQuestion.text.isNullOrEmpty())
@@ -540,13 +535,12 @@ class InlineTextOverlayController(
         }
 
         fun stylePresetButtons(btn1: ImageButton, btn2: ImageButton, btn3: ImageButton?, enabled: Boolean) {
-            btn1.isEnabled = enabled
-            btn2.isEnabled = enabled
-            btn3?.isEnabled = enabled
-            val targetAlpha = if (enabled) 1f else 0.35f
-            btn1.alpha = targetAlpha
-            btn2.alpha = targetAlpha
-            btn3?.alpha = targetAlpha
+            btn1.isEnabled = true
+            btn2.isEnabled = true
+            btn3?.isEnabled = true
+            btn1.alpha = 1f
+            btn2.alpha = 1f
+            btn3?.alpha = 1f
         }
         stylePresetButtons(btnWordBrowserPreset1, btnWordBrowserPreset2, btnWordBrowserPreset3, enabled = true)
         stylePresetButtons(btnCutoutBrowserPreset1, btnCutoutBrowserPreset2, btnCutoutBrowserPreset3, enabled = true)
@@ -555,7 +549,7 @@ class InlineTextOverlayController(
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                stylePresetButtons(btnWordBrowserPreset1, btnWordBrowserPreset2, btnWordBrowserPreset3, enabled = s.isNullOrBlank())
+                stylePresetButtons(btnWordBrowserPreset1, btnWordBrowserPreset2, btnWordBrowserPreset3, enabled = true)
                 styleClearButton(btnWordBrowserAiClear, !s.isNullOrEmpty())
             }
         })
@@ -563,7 +557,7 @@ class InlineTextOverlayController(
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                stylePresetButtons(btnCutoutBrowserPreset1, btnCutoutBrowserPreset2, btnCutoutBrowserPreset3, enabled = s.isNullOrBlank())
+                stylePresetButtons(btnCutoutBrowserPreset1, btnCutoutBrowserPreset2, btnCutoutBrowserPreset3, enabled = true)
                 styleClearButton(btnCutoutBrowserAiClear, !s.isNullOrEmpty())
             }
         })
@@ -665,17 +659,13 @@ class InlineTextOverlayController(
             }
         }
         btnWordBrowserPreset1.setOnClickListener {
-            if (!btnWordBrowserPreset1.isEnabled || !etWordBrowserAiQuestion.text.isNullOrBlank()) return@setOnClickListener
             fireWordBrowserPreset(SelectionToolbarHelper.getBox2Preset1Text(context))
         }
         btnWordBrowserPreset2.setOnClickListener {
-            if (!btnWordBrowserPreset2.isEnabled || !etWordBrowserAiQuestion.text.isNullOrBlank()) return@setOnClickListener
             fireWordBrowserPreset(SelectionToolbarHelper.getBox2Preset2Text(context))
         }
         btnWordBrowserPreset3?.setOnClickListener {
-            if (btnWordBrowserPreset3.isEnabled && etWordBrowserAiQuestion.text.isNullOrBlank()) {
-                fireWordBrowserPreset(SelectionToolbarHelper.getBox2Preset3Text(context))
-            }
+            fireWordBrowserPreset(SelectionToolbarHelper.getBox2Preset3Text(context))
         }
         btnWordBrowserAiSend.setOnClickListener { submitWordBrowserAi() }
         etWordBrowserAiQuestion.setOnEditorActionListener { _, actionId, _ ->
@@ -762,17 +752,13 @@ class InlineTextOverlayController(
             onDismiss()
         }
         btnCutoutBrowserPreset1.setOnClickListener {
-            if (!btnCutoutBrowserPreset1.isEnabled || !etCutoutBrowserAiQuestion.text.isNullOrBlank()) return@setOnClickListener
             fireCutoutBrowserPreset(SelectionToolbarHelper.getBox2Preset1Text(context))
         }
         btnCutoutBrowserPreset2.setOnClickListener {
-            if (!btnCutoutBrowserPreset2.isEnabled || !etCutoutBrowserAiQuestion.text.isNullOrBlank()) return@setOnClickListener
             fireCutoutBrowserPreset(SelectionToolbarHelper.getBox2Preset2Text(context))
         }
         btnCutoutBrowserPreset3?.setOnClickListener {
-            if (btnCutoutBrowserPreset3.isEnabled && etCutoutBrowserAiQuestion.text.isNullOrBlank()) {
-                fireCutoutBrowserPreset(SelectionToolbarHelper.getBox2Preset3Text(context))
-            }
+            fireCutoutBrowserPreset(SelectionToolbarHelper.getBox2Preset3Text(context))
         }
         btnCutoutBrowserAiSend.setOnClickListener { submitCutoutBrowserAi() }
         etCutoutBrowserAiQuestion.setOnEditorActionListener { _, actionId, _ ->

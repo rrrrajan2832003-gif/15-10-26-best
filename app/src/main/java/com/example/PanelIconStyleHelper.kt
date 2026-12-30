@@ -1042,12 +1042,11 @@ object PanelIconStyleHelper {
                 setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(120, 100, 116, 139))
             }
         }
-        etWordBrowserAiQuestion.background = inputBg
+        etWordBrowserAiQuestion.background = null
         etWordBrowserAiQuestion.setTextColor(primaryTextColor)
         etWordBrowserAiQuestion.setHintTextColor(hintTextColor)
 
-        val cutoutInputBg = inputBg.constantState?.newDrawable()?.mutate() ?: inputBg
-        etCutoutBrowserAiQuestion.background = cutoutInputBg
+        etCutoutBrowserAiQuestion.background = null
         etCutoutBrowserAiQuestion.setTextColor(primaryTextColor)
         etCutoutBrowserAiQuestion.setHintTextColor(hintTextColor)
 

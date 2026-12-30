@@ -36,8 +36,16 @@
     <uses-permission
         android:name="android.permission.WRITE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <queries>
+        <!-- Intent query for detecting installed VPN apps -->
+        <intent>
+            <action android:name="android.net.VpnService" />
+        </intent>
         <!-- Intent queries for opening web links in browser -->
         <intent>
             <action android:name="android.intent.action.VIEW" />

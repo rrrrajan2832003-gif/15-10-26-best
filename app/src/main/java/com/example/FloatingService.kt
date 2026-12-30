@@ -41,6 +41,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -306,12 +307,8 @@ class FloatingService : Service() {
             isPrefListenerRegistered = true
         }
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        if (!isPrimaryClipListenerRegistered) {
-            runCatching {
-                clipboardManager.addPrimaryClipChangedListener(primaryClipChangedListener)
-                isPrimaryClipListenerRegistered = true
-            }
-        }
+        // Primary clip change listener disabled intentionally to prevent Android 12+
+        // "Smart Shortcuts: All Features pasted from your clipboard" system toast.
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         if (!isScreenStateReceiverRegistered) {
             val screenFilter = IntentFilter().apply {
@@ -527,9 +524,28 @@ class FloatingService : Service() {
             PanelIconStyleHelper.PREF_ICON_CIRCLE_SIZE,
             PanelIconStyleHelper.DEFAULT_ICON_CIRCLE_SIZE_DP
         ).coerceIn(PanelIconStyleHelper.MIN_ICON_CIRCLE_SIZE_DP, PanelIconStyleHelper.MAX_ICON_CIRCLE_SIZE_DP)
-        val defaultTopShortcuts = "calculator,translate,clipboard,notes,open_app_drawer,settings"
+        val defaultTopShortcuts = "calculator,vpn,clipboard,notes,open_app_drawer,settings"
         val topSavedStr = prefs.getString("top_shortcuts_list", defaultTopShortcuts) ?: defaultTopShortcuts
-        cachedTopShortcuts = topSavedStr.split(",").filter { it.isNotEmpty() }
+        val parsedTop = topSavedStr.split(",").filter { it.isNotEmpty() }.toMutableList()
+        // Replace legacy Translate icon immediately after Calculator (or any legacy "translate" tab) with One-Click VPN
+        var topChanged = false
+        val calcIdx = parsedTop.indexOf("calculator")
+        if (calcIdx >= 0 && calcIdx + 1 < parsedTop.size &&
+            parsedTop[calcIdx + 1] in setOf("translate", "screen_translate", "floating_translator")
+        ) {
+            parsedTop[calcIdx + 1] = "vpn"
+            topChanged = true
+        }
+        for (i in parsedTop.indices) {
+            if (parsedTop[i] == "translate") {
+                parsedTop[i] = "vpn"
+                topChanged = true
+            }
+        }
+        if (topChanged) {
+            prefs.edit().putString("top_shortcuts_list", parsedTop.joinToString(",")).apply()
+        }
+        cachedTopShortcuts = parsedTop
         cachedShortcutPages = computeShortcutsPages(prefs)
         isCachesInitialized = true
     }
@@ -1001,8 +1017,14 @@ class FloatingService : Service() {
 
         dialog.setItems(actionNames) { d, which ->
             val selectedId = actionIds[which]
-            onShortcutSelected(selectedId)
             d.dismiss()
+            if (selectedId == "custom_app") {
+                showCustomAppPickerDialog { savedActionId ->
+                    onShortcutSelected(savedActionId)
+                }
+            } else {
+                onShortcutSelected(selectedId)
+            }
         }
         
         val alert = dialog.create()
@@ -1015,6 +1037,51 @@ class FloatingService : Service() {
         alert.show()
     }
 
+    private fun showCustomAppPickerDialog(onAppPicked: (String) -> Unit) {
+        serviceScope.launch {
+            val installedApps = withContext(Dispatchers.IO) {
+                val pm = packageManager
+                val queryIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                val resolved = runCatching { pm.queryIntentActivities(queryIntent, 0) }.getOrDefault(emptyList())
+                val seen = HashSet<String>()
+                resolved.mapNotNull { info ->
+                    val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                    if (pkg == packageName || !seen.add(pkg)) return@mapNotNull null
+                    val label = runCatching { info.loadLabel(pm).toString().trim() }.getOrDefault(pkg).ifEmpty { pkg }
+                    pkg to label
+                }.sortedBy { it.second.lowercase(Locale.getDefault()) }
+            }
+            if (installedApps.isEmpty()) {
+                Toast.makeText(this@FloatingService, "No launchable apps found", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val labels = installedApps.map { it.second }.toTypedArray()
+            val alert = android.app.AlertDialog.Builder(this@FloatingService, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Add Installed App to Shortcuts")
+                .setItems(labels) { d, which ->
+                    val (pkg, label) = installedApps[which]
+                    val saved = saveCustomAppShortcut(prefs, label, pkg)
+                    d.dismiss()
+                    if (saved != null) {
+                        refreshInMemoryCaches()
+                        Toast.makeText(this@FloatingService, "Added $label to Shortcuts", Toast.LENGTH_SHORT).show()
+                        onAppPicked(saved.id)
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .create()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                alert.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+            } else {
+                @Suppress("DEPRECATION")
+                alert.window?.setType(WindowManager.LayoutParams.TYPE_PHONE)
+            }
+            runCatching { alert.show() }
+        }
+    }
+
     private fun getSystemDrawable(attrId: Int): Drawable? {
         val attrs = intArrayOf(attrId)
         val ta = obtainStyledAttributes(attrs)
@@ -1025,7 +1092,7 @@ class FloatingService : Service() {
 
     private fun isTabTool(shortcutId: String): Boolean {
         return when (shortcutId) {
-            "calculator", "translate", "clipboard", "notes", "open_app_drawer", "settings" -> true
+            "calculator", "clipboard", "notes", "open_app_drawer", "settings" -> true
             else -> false
         }
     }
@@ -1052,14 +1119,7 @@ class FloatingService : Service() {
         if (isShieldHidden) return
         isPopupAlignedToEdge = alignToEdge
         Log.i("FloatingService", "Popup opened.")
-        if (::clipboardManager.isInitialized) {
-            ClipboardSyncHelper.captureIfNew(
-                context = this,
-                clipboardManager = clipboardManager,
-                scope = serviceScope,
-                requireTimestampChange = true
-            )
-        }
+        // Do NOT call primaryClip automatically here to prevent Android 12+ clipboard toast.
 
         hideFloatingMenu()
         popupSessionJob = Job(serviceScope.coroutineContext[Job])
@@ -1425,7 +1485,9 @@ class FloatingService : Service() {
             secondaryLayouts.forEach { sec -> sec.background = null }
         }
 
-        val topShortcuts = cachedTopShortcuts.toMutableList()
+        val topShortcuts = cachedTopShortcuts.map { id ->
+            if (id == "translate") "vpn" else id
+        }.toMutableList()
 
         var activeTabIndex = -1
         val tabButtons = ArrayList<ImageView>()
@@ -1784,7 +1846,12 @@ class FloatingService : Service() {
             "floating_media_files" -> android.R.drawable.ic_menu_gallery
             "floating_whatsapp" -> R.drawable.ic_radial_whatsapp
             "floating_meta_ai" -> R.drawable.ic_floating_meta_ai
-            "floating_instagram", "floating_facebook", "floating_telegram" -> R.drawable.ic_floating_window
+            "floating_instagram", "floating_facebook", "floating_facebook_1", "floating_facebook_2", "floating_facebook_3", "floating_telegram" -> R.drawable.ic_floating_window
+            "voice_link_video_to_text" -> android.R.drawable.ic_btn_speak_now
+            "payment_history" -> android.R.drawable.ic_menu_recent_history
+            "app_usage_history" -> android.R.drawable.ic_menu_recent_history
+            "long_screenshot" -> R.drawable.ic_radial_screenshot
+            "vpn" -> R.drawable.ic_tab_vpn
             "find_song" -> android.R.drawable.ic_btn_speak_now
             "audio_record" -> android.R.drawable.ic_btn_speak_now
             "google_ai_mode" -> R.drawable.ic_toolbar_ai_mode
@@ -2504,9 +2571,37 @@ class FloatingService : Service() {
                     activePopupWindow?.dismiss()
                     FloatingMiniApps.openFloatingSocialApp(this, getOrCreateFloatingWindowManager(), getConfiguredAccentColor(), "instagram")
                 }
-                "floating_facebook" -> {
+                "floating_facebook", "floating_facebook_1" -> {
                     activePopupWindow?.dismiss()
-                    FloatingMiniApps.openFloatingSocialApp(this, getOrCreateFloatingWindowManager(), getConfiguredAccentColor(), "facebook")
+                    FloatingMiniApps.openFloatingSocialApp(this, getOrCreateFloatingWindowManager(), getConfiguredAccentColor(), "facebook_1")
+                }
+                "floating_facebook_2" -> {
+                    activePopupWindow?.dismiss()
+                    FloatingMiniApps.openFloatingSocialApp(this, getOrCreateFloatingWindowManager(), getConfiguredAccentColor(), "facebook_2")
+                }
+                "floating_facebook_3" -> {
+                    activePopupWindow?.dismiss()
+                    FloatingMiniApps.openFloatingSocialApp(this, getOrCreateFloatingWindowManager(), getConfiguredAccentColor(), "facebook_3")
+                }
+                "voice_link_video_to_text" -> {
+                    activePopupWindow?.dismiss()
+                    FloatingVoiceLinkTextExtractor.open(this, getOrCreateFloatingWindowManager(), serviceScope, getConfiguredAccentColor())
+                }
+                "payment_history" -> {
+                    activePopupWindow?.dismiss()
+                    FloatingPaymentHistoryWindow.open(this, getOrCreateFloatingWindowManager(), serviceScope, getConfiguredAccentColor())
+                }
+                "app_usage_history" -> {
+                    activePopupWindow?.dismiss()
+                    FloatingAppUsageWindow.open(this, getOrCreateFloatingWindowManager(), serviceScope, getConfiguredAccentColor())
+                }
+                "long_screenshot" -> {
+                    activePopupWindow?.dismiss()
+                    LongScreenshotController.start(this, serviceScope, getConfiguredAccentColor())
+                }
+                "vpn" -> {
+                    activePopupWindow?.dismiss()
+                    VpnShortcutHelper.launchOneClickVpn(this)
                 }
                 "floating_telegram" -> {
                     activePopupWindow?.dismiss()
@@ -2875,23 +2970,44 @@ class FloatingService : Service() {
                     FreeformWindowLauncher.launchFullscreen(this, targetIntent, "Messages")
                 }
                 "custom_app" -> {
-                    val customPkg = context.getSharedPreferences("smart_dot_prefs", Context.MODE_PRIVATE)
-                        .getString("custom_app_package", "") ?: ""
-                    if (customPkg.isNotEmpty()) {
-                        val intent = pm.getLaunchIntentForPackage(customPkg)
-                        if (intent != null) {
-                            activePopupWindow?.dismiss()
-                            FreeformWindowLauncher.launchFullscreen(this, intent, customPkg)
-                        } else {
-                            Toast.makeText(context, "App payload '$customPkg' not found.", Toast.LENGTH_SHORT).show()
+                    activePopupWindow?.dismiss()
+                    showCustomAppPickerDialog { savedActionId ->
+                        val pages = getShortcutsPages(prefs).map { it.toMutableList() }
+                        var placed = false
+                        outer@ for (pIdx in pages.indices) {
+                            for (sIdx in pages[pIdx].indices) {
+                                if (pages[pIdx][sIdx].isBlank() || pages[pIdx][sIdx] == "empty" || pages[pIdx][sIdx] == "add_shortcut") {
+                                    pages[pIdx][sIdx] = savedActionId
+                                    placed = true
+                                    break@outer
+                                }
+                            }
                         }
-                    } else {
-                        Toast.makeText(context, "Configure custom package in app dashboard first.", Toast.LENGTH_SHORT).show()
-                        launchSettings()
+                        if (!placed) {
+                            val updatedLast = pages.last().toMutableList()
+                            updatedLast[updatedLast.lastIndex] = savedActionId
+                            val mutablePages = pages.toMutableList()
+                            mutablePages[mutablePages.lastIndex] = updatedLast
+                            saveShortcutsPages(prefs, mutablePages)
+                        } else {
+                            saveShortcutsPages(prefs, pages)
+                        }
+                        if (isPopupAlignedToEdge) showSidebarPanel() else showAssistantSidebar()
                     }
                 }
                 else -> {
                     when {
+                        isCustomAppShortcut(actionId) -> {
+                            val appShortcut = findCustomAppShortcut(prefs, actionId)
+                            val targetPkg = appShortcut?.packageName ?: actionId.removePrefix(CUSTOM_APP_PREFIX)
+                            val launchIntent = pm.getLaunchIntentForPackage(targetPkg)
+                            if (launchIntent != null) {
+                                activePopupWindow?.dismiss()
+                                FreeformWindowLauncher.launchFullscreen(this, launchIntent, appShortcut?.label ?: targetPkg)
+                            } else {
+                                Toast.makeText(context, "App '$targetPkg' not found.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                         isCustomWhatsAppShortcut(actionId) -> {
                             activePopupWindow?.dismiss()
                             val waShortcut = findCustomWhatsAppShortcut(prefs, actionId)
@@ -3035,6 +3151,13 @@ class FloatingService : Service() {
                 (effectiveIconRoom * density).toInt(),
                 Gravity.CENTER
             )
+            val customAppDrawable: Drawable? = if (!isEmpty && isCustomAppShortcut(actionId)) {
+                val targetPkg = findCustomAppShortcut(prefs, actionId)?.packageName
+                    ?: actionId.removePrefix(CUSTOM_APP_PREFIX)
+                runCatching { packageManager.getApplicationIcon(targetPkg) }.getOrNull()
+            } else {
+                null
+            }
             if (isEmpty) {
                 PanelIconStyleHelper.applyIconDrawableWithStyle(
                     imageView = this,
@@ -3047,6 +3170,10 @@ class FloatingService : Service() {
                     useCustomAccent = useCustomAccent
                 )
                 alpha = 0.55f
+            } else if (customAppDrawable != null) {
+                clearColorFilter()
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageDrawable(customAppDrawable)
             } else {
                 PanelIconStyleHelper.applyIconDrawableWithStyle(
                     imageView = this,
@@ -3788,32 +3915,27 @@ class FloatingService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        if (note.title.isNotBlank()) {
-            val titleView = TextView(this).apply {
-                text = if (note.pinned) "📌 ${note.title}" else note.title
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 12.5f
-                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-            }
-            textContainer.addView(titleView)
-        }
+        val singleLineRaw = note.title.trim().ifEmpty {
+            note.content.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: "Untitled Note"
+        }.replace('\n', ' ').trim()
+        val displayLine = if (note.pinned) "📌 $singleLineRaw" else singleLineRaw
 
         val noteText = TextView(this).apply {
-            text = if (note.pinned && note.title.isBlank()) "📌 ${note.content}" else note.content
-            setTextColor(Color.WHITE)
+            text = displayLine
+            setTextColor(if (note.pinned) Color.parseColor("#38BDF8") else Color.WHITE)
             textSize = 12.5f
-        }
-
-        val noteTimeStr = SimpleDateFormat("HH:mm - dd MMM", Locale.getDefault()).format(Date(note.timestamp))
-        val noteTime = TextView(this).apply {
-            text = "$noteTimeStr  • Tap to edit"
-            setTextColor(Color.parseColor("#64748B"))
-            textSize = 9f
-            setPadding(0, 2, 0, 0)
+            setTypeface(android.graphics.Typeface.DEFAULT, if (note.pinned) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            maxLines = 1
+            isSingleLine = true
+            setHorizontallyScrolling(false)
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         textContainer.addView(noteText)
-        textContainer.addView(noteTime)
 
         // Pin button
         val btnPinNote = TextView(this).apply {
@@ -4027,7 +4149,12 @@ class FloatingService : Service() {
 
         // Core interactive evaluation algorithm
         popupView.findViewById<Button>(R.id.btn_calc_eq).apply {
-            setBackgroundColor(accentColor)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 8f * density
+                setColor(accentColor)
+            }
+            backgroundTintList = null
             setOnClickListener {
                 if (isHistoryVisible) {
                     isHistoryVisible = false

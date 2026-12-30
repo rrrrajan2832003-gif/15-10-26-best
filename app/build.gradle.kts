@@ -105,6 +105,7 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.recyclerview)
   implementation("androidx.viewpager:viewpager:1.0.0")
+  implementation("androidx.webkit:webkit:1.12.1")
   // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)

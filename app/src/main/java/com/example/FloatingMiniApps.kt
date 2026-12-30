@@ -60,6 +60,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.example.database.NoteEntry
 import com.example.database.SmartDotDatabase
 import kotlinx.coroutines.CoroutineScope
@@ -1544,9 +1547,9 @@ object FloatingMiniApps {
         ) { managed ->
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#161822"))
+                setBackgroundColor(Color.WHITE)
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                setPadding(dp(context, 4f), dp(context, 4f), dp(context, 4f), 0)
+                setPadding(0, 0, 0, 0)
             }
 
             val prefs = context.getSharedPreferences(SelectionToolbarHelper.PREFS_NAME, Context.MODE_PRIVATE)
@@ -1693,26 +1696,60 @@ object FloatingMiniApps {
             val retainedWebViews = HashSet<WebView>()
             var activeTabIdx = 0
 
-            // Reusable collapsible panel for Bookmarks, History, or Downloads
-            fun buildOverlaySheet(sheetTag: String, titleText: String): Pair<LinearLayout, LinearLayout> {
+            // Stack container so drawer overlays (like 70%-width History) float cleanly over the visible web page
+            val contentStack = FrameLayout(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            }
+
+            // Full-width container with transparent right 30% area for the History drawer
+            val historyDrawerOverlay = FrameLayout(context).apply {
+                tag = "fw_browser_history_overlay"
+                visibility = View.GONE
+                setBackgroundColor(Color.TRANSPARENT)
+                isClickable = true
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setOnClickListener {
+                    visibility = View.GONE
+                }
+            }
+
+            // Reusable full-height overlay panel for Bookmarks, History (70% left drawer), or Downloads
+            fun buildOverlaySheet(
+                sheetTag: String,
+                titleText: String,
+                isLeftDrawer: Boolean = false
+            ): Pair<LinearLayout, LinearLayout> {
                 val listCol = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                }
-                val scroll = ScrollView(context).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
-                        dp(context, 170f)
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                val scroll = ScrollView(context).apply {
+                    isFillViewport = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
                     )
                     addView(listCol)
                 }
                 val sheetHeader = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, 0, 0, dp(context, 4f))
+                    setPadding(0, 0, 0, dp(context, 6f))
                 }
                 sheetHeader.addView(TextView(context).apply {
                     text = titleText
-                    textSize = 12f
+                    textSize = 13f
                     setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
                     setTextColor(accentColor)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1720,27 +1757,52 @@ object FloatingMiniApps {
                 val sheet = LinearLayout(context).apply {
                     tag = sheetTag
                     orientation = LinearLayout.VERTICAL
-                    visibility = View.GONE
-                    setPadding(dp(context, 8f), dp(context, 6f), dp(context, 8f), dp(context, 6f))
+                    visibility = if (isLeftDrawer) View.VISIBLE else View.GONE
+                    isClickable = true
+                    isFocusable = true
+                    setPadding(dp(context, 10f), dp(context, 8f), dp(context, 10f), dp(context, 8f))
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(context, 10f).toFloat()
+                        val r = dp(context, 10f).toFloat()
+                        if (isLeftDrawer) {
+                            cornerRadii = floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+                        } else {
+                            cornerRadius = r
+                        }
                         setColor(Color.parseColor("#0F172A"))
                         setStroke(1, accentColor)
                     }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = dp(context, 4f)
+                    layoutParams = if (isLeftDrawer) {
+                        val initialWidth = if (contentStack.width > 0) {
+                            (contentStack.width * 0.70f).toInt()
+                        } else {
+                            (context.resources.displayMetrics.widthPixels * 0.60f).toInt()
+                        }
+                        FrameLayout.LayoutParams(
+                            initialWidth,
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            Gravity.START or Gravity.TOP
+                        )
+                    } else {
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
                     }
                 }
                 sheetHeader.addView(TextView(context).apply {
                     text = "✕"
-                    textSize = 13f
+                    textSize = 14f
                     setTextColor(Color.parseColor("#94A3B8"))
-                    setPadding(dp(context, 8f), dp(context, 2f), dp(context, 4f), dp(context, 2f))
-                    setOnClickListener { sheet.visibility = View.GONE }
+                    setPadding(dp(context, 10f), dp(context, 4f), dp(context, 6f), dp(context, 4f))
+                    setOnClickListener {
+                        if (isLeftDrawer) {
+                            historyDrawerOverlay.visibility = View.GONE
+                        } else {
+                            sheet.visibility = View.GONE
+                        }
+                        webHost.visibility = View.VISIBLE
+                    }
                 })
                 sheet.addView(sheetHeader)
                 sheet.addView(scroll)
@@ -1748,13 +1810,32 @@ object FloatingMiniApps {
             }
 
             val (bookmarksSheet, bookmarksListContainer) = buildOverlaySheet("fw_browser_bookmarks_sheet", "★ Bookmarks")
-            val (historySheet, historyListContainer) = buildOverlaySheet("fw_browser_history_sheet", "🕒 History")
+            val (historySheet, historyListContainer) = buildOverlaySheet("fw_browser_history_sheet", "🕒 History", isLeftDrawer = true)
             val (downloadsSheet, downloadsListContainer) = buildOverlaySheet("fw_browser_downloads_sheet", "⬇ Downloads")
+            historyDrawerOverlay.addView(historySheet)
+
+            fun updateHistoryDrawerWidth() {
+                val hostW = contentStack.width
+                if (hostW > 0) {
+                    val targetW = (hostW * 0.70f).toInt().coerceAtLeast(1)
+                    val lp = historySheet.layoutParams as? FrameLayout.LayoutParams
+                    if (lp != null && lp.width != targetW) {
+                        lp.width = targetW
+                        historySheet.layoutParams = lp
+                    }
+                }
+            }
+            contentStack.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if ((right - left) != (oldRight - oldLeft)) {
+                    updateHistoryDrawerWidth()
+                }
+            }
 
             fun hideAllSheets() {
                 bookmarksSheet.visibility = View.GONE
-                historySheet.visibility = View.GONE
+                historyDrawerOverlay.visibility = View.GONE
                 downloadsSheet.visibility = View.GONE
+                webHost.visibility = View.VISIBLE
             }
 
             fun activeCurrentUrl(): String {
@@ -1858,6 +1939,7 @@ object FloatingMiniApps {
                         setOnClickListener {
                             loadUrlInActiveTab(entry.url)
                             bookmarksSheet.visibility = View.GONE
+                            webHost.visibility = View.VISIBLE
                         }
                     }
                     val textCol = LinearLayout(context).apply {
@@ -1930,7 +2012,8 @@ object FloatingMiniApps {
                         }
                         setOnClickListener {
                             loadUrlInActiveTab(entry.url)
-                            historySheet.visibility = View.GONE
+                            historyDrawerOverlay.visibility = View.GONE
+                            webHost.visibility = View.VISIBLE
                         }
                     }
                     row.addView(TextView(context).apply {
@@ -2172,27 +2255,34 @@ object FloatingMiniApps {
                             FloatingWindowManager.WindowMenuItem("bookmarks", "★ Bookmarks", "fw_browser_bookmarks_list") {
                                 if (bookmarksSheet.visibility == View.VISIBLE) {
                                     bookmarksSheet.visibility = View.GONE
+                                    webHost.visibility = View.VISIBLE
                                 } else {
                                     hideAllSheets()
                                     renderBookmarksSheet()
+                                    webHost.visibility = View.VISIBLE
                                     bookmarksSheet.visibility = View.VISIBLE
                                 }
                             },
                             FloatingWindowManager.WindowMenuItem("history", "🕒 History", "fw_browser_history_btn") {
-                                if (historySheet.visibility == View.VISIBLE) {
-                                    historySheet.visibility = View.GONE
+                                if (historyDrawerOverlay.visibility == View.VISIBLE) {
+                                    historyDrawerOverlay.visibility = View.GONE
+                                    webHost.visibility = View.VISIBLE
                                 } else {
                                     hideAllSheets()
                                     renderHistorySheet()
-                                    historySheet.visibility = View.VISIBLE
+                                    updateHistoryDrawerWidth()
+                                    webHost.visibility = View.VISIBLE
+                                    historyDrawerOverlay.visibility = View.VISIBLE
                                 }
                             },
                             FloatingWindowManager.WindowMenuItem("downloads", "⬇ Downloads", "fw_browser_downloads_btn") {
                                 if (downloadsSheet.visibility == View.VISIBLE) {
                                     downloadsSheet.visibility = View.GONE
+                                    webHost.visibility = View.VISIBLE
                                 } else {
                                     hideAllSheets()
                                     renderDownloadsSheet()
+                                    webHost.visibility = View.VISIBLE
                                     downloadsSheet.visibility = View.VISIBLE
                                 }
                             },
@@ -2607,21 +2697,32 @@ object FloatingMiniApps {
                 }
             }
 
+            webHost.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            contentStack.addView(webHost)
+            contentStack.addView(bookmarksSheet)
+            contentStack.addView(historyDrawerOverlay)
+            contentStack.addView(downloadsSheet)
+
             container.addView(urlBar)
             container.addView(progressBar)
             container.addView(tabsScroll)
-            container.addView(bookmarksSheet)
-            container.addView(historySheet)
-            container.addView(downloadsSheet)
-            container.addView(webHost)
+            container.addView(contentStack)
 
             managed.onBackPressed = {
-                val activeWebView = tabs.getOrNull(activeTabIdx)?.webView
-                if (activeWebView != null && activeWebView.canGoBack()) {
-                    activeWebView.goBack()
+                if (historyDrawerOverlay.visibility == View.VISIBLE) {
+                    historyDrawerOverlay.visibility = View.GONE
                     true
                 } else {
-                    false
+                    val activeWebView = tabs.getOrNull(activeTabIdx)?.webView
+                    if (activeWebView != null && activeWebView.canGoBack()) {
+                        activeWebView.goBack()
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
 
@@ -2756,9 +2857,23 @@ object FloatingMiniApps {
                 iconRes = R.drawable.ic_floating_window,
                 defaultDesktop = false
             )
-            "facebook" -> SocialSpec(
-                windowId = "floating_facebook",
-                title = context.getString(R.string.floating_window_title_facebook),
+            "facebook", "facebook_1" -> SocialSpec(
+                windowId = "floating_facebook_1",
+                title = context.getString(R.string.floating_window_title_facebook_1),
+                url = "https://m.facebook.com",
+                iconRes = R.drawable.ic_floating_window,
+                defaultDesktop = false
+            )
+            "facebook_2" -> SocialSpec(
+                windowId = "floating_facebook_2",
+                title = context.getString(R.string.floating_window_title_facebook_2),
+                url = "https://m.facebook.com",
+                iconRes = R.drawable.ic_floating_window,
+                defaultDesktop = false
+            )
+            "facebook_3" -> SocialSpec(
+                windowId = "floating_facebook_3",
+                title = context.getString(R.string.floating_window_title_facebook_3),
                 url = "https://m.facebook.com",
                 iconRes = R.drawable.ic_floating_window,
                 defaultDesktop = false
@@ -2818,11 +2933,26 @@ object FloatingMiniApps {
             }
 
             val isWhatsApp = appId == "whatsapp"
+            val isolatedProfileName: String? = when (appId) {
+                "facebook", "facebook_1" -> "smartdot_fb_account_1"
+                "facebook_2" -> "smartdot_fb_account_2"
+                "facebook_3" -> "smartdot_fb_account_3"
+                else -> null
+            }
             val reusedWhatsApp = if (isWhatsApp) cachedWhatsAppWebView else null
             val webView = (reusedWhatsApp?.also { cached ->
                 (cached.parent as? android.view.ViewGroup)?.removeView(cached)
             } ?: KeepAliveWebView(context)).apply {
                 tag = "fw_social_webview_$appId"
+                // Isolate each Facebook account in its own WebView Profile (cookies, storage, cache)
+                if (isolatedProfileName != null &&
+                    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                ) {
+                    runCatching {
+                        val profile = ProfileStore.getInstance().getOrCreateProfile(isolatedProfileName)
+                        WebViewCompat.setProfile(this, profile.name)
+                    }
+                }
                 setBackgroundColor(Color.WHITE)
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
                 if (isWhatsApp) {
@@ -2835,6 +2965,15 @@ object FloatingMiniApps {
                 } else {
                     configureWebViewCommon(context, this, desktopMode = isDesktopMode)
                     applySocialViewportMode(this, isDesktopMode)
+                }
+                if (isolatedProfileName != null &&
+                    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                ) {
+                    runCatching {
+                        val cm = ProfileStore.getInstance().getOrCreateProfile(isolatedProfileName).cookieManager
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(this, true)
+                    }
                 }
                 setOnTouchListener { v, ev ->
                     if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -2858,7 +2997,15 @@ object FloatingMiniApps {
                             }
                             addBrowserHistory(context, view?.title ?: spec.title, url)
                         }
-                        runCatching { CookieManager.getInstance().flush() }
+                        if (isolatedProfileName != null &&
+                            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                        ) {
+                            runCatching {
+                                ProfileStore.getInstance().getOrCreateProfile(isolatedProfileName).cookieManager.flush()
+                            }
+                        } else {
+                            runCatching { CookieManager.getInstance().flush() }
+                        }
                         if (pendingMetaAiTrigger && view != null && url?.contains("whatsapp.com", ignoreCase = true) == true) {
                             val js = getWhatsAppMetaAiOpenScript()
                             view.evaluateJavascript(js) { res ->
@@ -7028,7 +7175,7 @@ object FloatingMiniApps {
             container.addView(displayCard)
             container.addView(historyPanel)
 
-            rows.forEach { rowTokens ->
+            rows.forEachIndexed { rowIdx, rowTokens ->
                 val rowLayout = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     weightSum = 4f
@@ -7037,10 +7184,10 @@ object FloatingMiniApps {
                         0,
                         1f
                     ).apply {
-                        bottomMargin = dp(context, 4f)
+                        bottomMargin = if (rowIdx < rows.lastIndex) dp(context, 2f) else 0
                     }
                 }
-                rowTokens.forEach { token ->
+                rowTokens.forEachIndexed { colIdx, token ->
                     val isEquals = token == "="
                     val isOp = token in listOf("C", "⌫", "%", "÷", "×", "-", "+")
                     val btn = TextView(context).apply {
@@ -7049,6 +7196,9 @@ object FloatingMiniApps {
                         textSize = 16f
                         setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
                         gravity = Gravity.CENTER
+                        setPadding(0, 0, 0, 0)
+                        minWidth = 0
+                        minHeight = 0
                         setTextColor(
                             when {
                                 isEquals -> Color.BLACK
@@ -7061,7 +7211,7 @@ object FloatingMiniApps {
                             setColor(if (isEquals) accentColor else Color.parseColor("#1E293B"))
                         }
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                            marginEnd = dp(context, 4f)
+                            marginEnd = if (colIdx < rowTokens.lastIndex) dp(context, 2f) else 0
                         }
                         setOnClickListener {
                             when (token) {

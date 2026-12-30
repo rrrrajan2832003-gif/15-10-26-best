@@ -32,6 +32,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.util.WeakHashMap
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Multi-window floating mini-apps engine using Android WindowManager overlays.
@@ -517,11 +518,12 @@ class FloatingWindowManager(
                     false
                 }
             }
-            setPadding(0, 0, 0, 0)
+            val thinBorderPx = (0.5f * density).toInt().coerceAtLeast(1)
+            setPadding(thinBorderPx, thinBorderPx, thinBorderPx, 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 14f * density
-                setColor(Color.WHITE)
+                setColor(Color.parseColor("#161822"))
             }
             elevation = 14f * density
         }

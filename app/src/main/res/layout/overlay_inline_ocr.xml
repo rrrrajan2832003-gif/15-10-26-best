@@ -181,17 +181,17 @@
                 android:layout_width="0dp"
                 android:layout_height="38dp"
                 android:layout_weight="1"
-                android:background="@android:color/transparent"
-                android:hint="@string/floating_ai_question_hint"
+                android:background="@null"
+                android:hint="Ask..."
                 android:imeOptions="actionSend"
                 android:inputType="textCapSentences"
                 android:maxLines="1"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
                 android:singleLine="true"
                 android:textColor="#F8FAFC"
                 android:textColorHint="#94A3B8"
-                android:textSize="12sp" />
+                android:textSize="12.5sp" />
 
             <ImageButton
                 android:id="@+id/btn_word_browser_preset_3"
@@ -345,17 +345,17 @@
                 android:layout_width="0dp"
                 android:layout_height="38dp"
                 android:layout_weight="1"
-                android:background="@android:color/transparent"
-                android:hint="@string/floating_ai_question_hint"
+                android:background="@null"
+                android:hint="Ask..."
                 android:imeOptions="actionSend"
                 android:inputType="textCapSentences"
                 android:maxLines="1"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
                 android:singleLine="true"
                 android:textColor="#F8FAFC"
                 android:textColorHint="#94A3B8"
-                android:textSize="12sp" />
+                android:textSize="12.5sp" />
 
             <ImageButton
                 android:id="@+id/btn_cutout_browser_preset_3"

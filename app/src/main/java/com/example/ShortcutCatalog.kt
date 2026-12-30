@@ -102,7 +102,91 @@ fun findCustomWhatsAppShortcut(
     return getCustomWhatsAppShortcuts(prefs).firstOrNull { it.id == actionId }
 }
 
+data class CustomAppShortcut(
+    val id: String,
+    val label: String,
+    val packageName: String
+)
+
+const val CUSTOM_APP_PREFIX = "custom_app_pkg_"
+const val PREF_CUSTOM_APP_SHORTCUTS = "custom_app_shortcuts"
+
+fun isCustomAppShortcut(actionId: String): Boolean = actionId.startsWith(CUSTOM_APP_PREFIX)
+
+fun getCustomAppShortcuts(prefs: SharedPreferences): List<CustomAppShortcut> {
+    val raw = prefs.getString(PREF_CUSTOM_APP_SHORTCUTS, null).orEmpty()
+    if (raw.isBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        val out = ArrayList<CustomAppShortcut>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim()
+            val label = obj.optString("label").trim()
+            val pkg = obj.optString("packageName").trim()
+            if (id.isNotEmpty() && pkg.isNotEmpty()) {
+                out.add(CustomAppShortcut(id = id, label = label.ifEmpty { pkg }, packageName = pkg))
+            }
+        }
+        out
+    }.getOrElse { emptyList() }
+}
+
+private fun persistCustomAppShortcuts(prefs: SharedPreferences, items: List<CustomAppShortcut>) {
+    val arr = JSONArray()
+    items.forEach { item ->
+        arr.put(JSONObject().apply {
+            put("id", item.id)
+            put("label", item.label)
+            put("packageName", item.packageName)
+        })
+    }
+    prefs.edit().putString(PREF_CUSTOM_APP_SHORTCUTS, arr.toString()).apply()
+}
+
+fun saveCustomAppShortcut(
+    prefs: SharedPreferences,
+    label: String,
+    packageName: String
+): CustomAppShortcut? {
+    val cleanPkg = packageName.trim()
+    val cleanLabel = label.trim().ifEmpty { cleanPkg }
+    if (cleanPkg.isEmpty()) return null
+    val current = getCustomAppShortcuts(prefs).toMutableList()
+    val id = "${CUSTOM_APP_PREFIX}$cleanPkg"
+    val existingIdx = current.indexOfFirst { it.packageName == cleanPkg || it.id == id }
+    val entry = CustomAppShortcut(id = id, label = cleanLabel, packageName = cleanPkg)
+    if (existingIdx >= 0) {
+        current[existingIdx] = entry
+    } else {
+        current.add(0, entry)
+    }
+    persistCustomAppShortcuts(prefs, current)
+    prefs.edit().putString("custom_app_package", cleanPkg).apply()
+    return entry
+}
+
+fun deleteCustomAppShortcut(prefs: SharedPreferences, idOrPkg: String) {
+    val updated = getCustomAppShortcuts(prefs).filterNot { it.id == idOrPkg || it.packageName == idOrPkg }
+    persistCustomAppShortcuts(prefs, updated)
+}
+
+fun findCustomAppShortcut(prefs: SharedPreferences, actionId: String): CustomAppShortcut? {
+    if (!isCustomAppShortcut(actionId)) return null
+    val pkgFallback = actionId.removePrefix(CUSTOM_APP_PREFIX)
+    return getCustomAppShortcuts(prefs).firstOrNull { it.id == actionId || it.packageName == pkgFallback }
+        ?: if (pkgFallback.isNotBlank()) CustomAppShortcut(actionId, pkgFallback, pkgFallback) else null
+}
+
 fun getAllAvailableActions(prefs: SharedPreferences): List<AvailableAction> {
+    val customAppActions = getCustomAppShortcuts(prefs).map { item ->
+        AvailableAction(
+            id = item.id,
+            name = item.label,
+            category = "Custom Apps",
+            description = "Launch ${item.label} (${item.packageName})"
+        )
+    }
     val customActions = getCustomWhatsAppShortcuts(prefs).map { item ->
         AvailableAction(
             id = item.id,
@@ -111,7 +195,7 @@ fun getAllAvailableActions(prefs: SharedPreferences): List<AvailableAction> {
             description = "Open ${item.title} (+${item.phoneDigits}) directly in Floating WhatsApp"
         )
     }
-    return customActions + ACTION_LIST
+    return customAppActions + customActions + ACTION_LIST
 }
 
 val ACTION_LIST = listOf(
@@ -129,8 +213,16 @@ val ACTION_LIST = listOf(
     AvailableAction("whatsapp_meta_ai", "WhatsApp Meta AI", "Floating Mini-Apps", "Open Meta AI chat directly inside Floating WhatsApp"),
     AvailableAction("floating_meta_ai", "Floating Meta AI", "Floating Mini-Apps", "Open Meta AI directly in SmartDot's movable floating browser window"),
     AvailableAction("floating_instagram", "Floating Instagram", "Floating Mini-Apps", "Movable resizable Instagram window inside SmartDot"),
-    AvailableAction("floating_facebook", "Floating Facebook", "Floating Mini-Apps", "Movable resizable Facebook window inside SmartDot"),
+    AvailableAction("floating_facebook", "Floating Facebook (Account 1)", "Floating Mini-Apps", "Movable resizable Facebook window (Account 1 profile)"),
+    AvailableAction("floating_facebook_1", "Facebook 1", "Floating Mini-Apps", "Isolated Floating Facebook Account 1"),
+    AvailableAction("floating_facebook_2", "Facebook 2", "Floating Mini-Apps", "Isolated Floating Facebook Account 2"),
+    AvailableAction("floating_facebook_3", "Facebook 3", "Floating Mini-Apps", "Isolated Floating Facebook Account 3"),
     AvailableAction("floating_telegram", "Floating Telegram", "Floating Mini-Apps", "Movable resizable Telegram Web window inside SmartDot"),
+    AvailableAction("voice_link_video_to_text", "Voice / Link / Video to Text", "Floating Mini-Apps", "Extract text from Hindi/English voice, YouTube/IG/FB links, or video files"),
+    AvailableAction("payment_history", "Payment History", "Floating Mini-Apps", "Track Navi, GPay, WhatsApp Pay & Bank UPI SMS debit/credit history"),
+    AvailableAction("app_usage_history", "App Usage History", "Floating Mini-Apps", "View today's app launches and screen time duration"),
+    AvailableAction("long_screenshot", "Long Screenshot", "System Shortcuts", "Auto-scrolling stitched long screenshot saved to Gallery"),
+    AvailableAction("vpn", "One-Click VPN", "Quick Preferences", "Launch installed VPN app or open VPN settings in 1 tap"),
     AvailableAction("find_song", "Find Song", "Floating Mini-Apps", "In-app floating song & hum listener that auto-plays results in Floating YouTube"),
 
     // System Actions
@@ -212,6 +304,12 @@ val ACTION_LIST = listOf(
 )
 
 fun resolveShortcutShortLabel(actionId: String, prefs: SharedPreferences? = null): String {
+    if (isCustomAppShortcut(actionId)) {
+        if (prefs != null) {
+            findCustomAppShortcut(prefs, actionId)?.let { return it.label }
+        }
+        return actionId.removePrefix(CUSTOM_APP_PREFIX).substringAfterLast('.').ifBlank { "App" }
+    }
     if (isCustomWhatsAppShortcut(actionId)) {
         if (prefs != null) {
             findCustomWhatsAppShortcut(prefs, actionId)?.let { return it.title }
@@ -232,8 +330,15 @@ fun resolveShortcutShortLabel(actionId: String, prefs: SharedPreferences? = null
         "whatsapp_meta_ai" -> "Meta AI"
         "floating_meta_ai" -> "Meta AI"
         "floating_instagram" -> "Instagram"
-        "floating_facebook" -> "Facebook"
+        "floating_facebook", "floating_facebook_1" -> "Facebook 1"
+        "floating_facebook_2" -> "Facebook 2"
+        "floating_facebook_3" -> "Facebook 3"
         "floating_telegram" -> "Telegram"
+        "voice_link_video_to_text" -> "Voice/Link"
+        "payment_history" -> "Payments"
+        "app_usage_history" -> "App Usage"
+        "long_screenshot" -> "Long Shot"
+        "vpn" -> "VPN"
         "find_song" -> "Find Song"
         "google_ai_mode" -> "AI Mode"
         "gemini" -> "Gemini"

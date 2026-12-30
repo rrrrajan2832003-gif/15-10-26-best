@@ -27,6 +27,12 @@ class ViewerPickerActivity : ComponentActivity() {
         deliverResult(uri, isImage = true)
     }
 
+    private val pickVideoLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        deliverResult(uri, isImage = false)
+    }
+
     private val openFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -119,6 +125,9 @@ class ViewerPickerActivity : ComponentActivity() {
                     finish()
                 }
             }
+            MODE_VIDEO -> pickVideoLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+            )
             else -> pickImageLauncher.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
             )
@@ -178,6 +187,7 @@ class ViewerPickerActivity : ComponentActivity() {
         const val EXTRA_PICK_MODE = "extra_pick_mode"
         const val EXTRA_ACCEPT_MIME_TYPES = "extra_accept_mime_types"
         const val MODE_IMAGE = "image"
+        const val MODE_VIDEO = "video"
         const val MODE_FILE = "file"
         const val MODE_MEDIA = "media"
         const val MODE_FOLDER = "folder"

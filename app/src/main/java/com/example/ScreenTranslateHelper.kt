@@ -65,9 +65,9 @@ class ScreenTranslateHelper(
     private val downloadedPairs = ConcurrentHashMap.newKeySet<String>()
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 
@@ -232,43 +232,90 @@ class ScreenTranslateHelper(
         }
 
         return withContext(Dispatchers.IO) {
-            val cleanText = text.trim()
-            if (cleanText.isEmpty()) return@withContext null
+            val sanitized = sanitizeForTranslation(text)
+            if (sanitized.isEmpty()) return@withContext null
 
-            // Primary: Official Google Translate Chrome-extension neural web engine endpoint
-            val primaryUrl = buildOfficialWebTranslateUrl(targetCode, cleanText)
-            val primaryResult = runCatching {
-                val request = Request.Builder()
-                    .url(primaryUrl)
-                    .header("User-Agent", CHROME_USER_AGENT)
-                    .get()
-                    .build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body?.string() ?: return@use null
-                    parseClients5TranslateJson(body)
+            val chunks = splitIntoTranslationChunks(sanitized, maxChunkChars = 900)
+            val combinedOut = StringBuilder()
+            var detectedSrc = "auto"
+            var anyTranslated = false
+
+            chunks.forEachIndexed { idx, chunk ->
+                val chunkResult = translateSingleChunkWithFallback(targetCode, chunk)
+                if (chunkResult != null && chunkResult.first.isNotBlank()) {
+                    anyTranslated = true
+                    combinedOut.append(chunkResult.first)
+                    if (detectedSrc == "auto" && chunkResult.second.isNotBlank()) {
+                        detectedSrc = chunkResult.second
+                    }
+                } else {
+                    combinedOut.append(chunk)
                 }
-            }.getOrNull()
-
-            if (primaryResult != null && primaryResult.first.isNotBlank()) {
-                return@withContext primaryResult
+                if (idx < chunks.lastIndex) {
+                    combinedOut.append('\n')
+                }
             }
 
-            // Fallback: Google Translate webapp single endpoint with Chrome User-Agent
-            val fallbackUrl = buildWebappFallbackTranslateUrl(targetCode, cleanText)
-            runCatching {
-                val request = Request.Builder()
-                    .url(fallbackUrl)
-                    .header("User-Agent", CHROME_USER_AGENT)
-                    .get()
-                    .build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body?.string() ?: return@use null
-                    parseGoogleFreeTranslateJson(body)
-                }
-            }.getOrNull()
+            if (!anyTranslated) return@withContext null
+            val finalText = combinedOut.toString().trim()
+            if (finalText.isEmpty()) return@withContext null
+            finalText to detectedSrc
         }
+    }
+
+    private fun translateSingleChunkWithFallback(targetCode: String, rawChunk: String): Pair<String, String>? {
+        val cleanText = rawChunk.trim()
+        if (cleanText.isEmpty()) return null
+
+        val primary = executeTranslateGet(
+            url = buildOfficialWebTranslateUrl(targetCode, cleanText),
+            parser = ::parseClients5TranslateJson
+        )
+        if (primary != null && primary.first.isNotBlank()) return primary
+
+        val fallback = executeTranslateGet(
+            url = buildWebappFallbackTranslateUrl(targetCode, cleanText),
+            parser = ::parseGoogleFreeTranslateJson
+        )
+        if (fallback != null && fallback.first.isNotBlank()) return fallback
+
+        // Retry with emojis/control symbols stripped in case special characters broke endpoint parsing
+        val simplified = stripUnusualSymbols(cleanText)
+        if (simplified.isNotBlank() && simplified != cleanText) {
+            val retryPrimary = executeTranslateGet(
+                url = buildOfficialWebTranslateUrl(targetCode, simplified),
+                parser = ::parseClients5TranslateJson
+            )
+            if (retryPrimary != null && retryPrimary.first.isNotBlank()) return retryPrimary
+
+            val retryFallback = executeTranslateGet(
+                url = buildWebappFallbackTranslateUrl(targetCode, simplified),
+                parser = ::parseGoogleFreeTranslateJson
+            )
+            if (retryFallback != null && retryFallback.first.isNotBlank()) return retryFallback
+        }
+
+        return null
+    }
+
+    private fun executeTranslateGet(
+        url: String,
+        parser: (String) -> Pair<String, String>?
+    ): Pair<String, String>? {
+        return runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", CHROME_USER_AGENT)
+                .header("Accept", "*/*")
+                .header("Accept-Language", "en-US,en;q=0.9,hi;q=0.8")
+                .get()
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string() ?: return@use null
+                parser(body)
+            }
+        }.getOrNull()
     }
 
     internal suspend fun detectSourceLanguageCode(text: String, fallbackTargetCode: String): String {
@@ -466,13 +513,79 @@ class ScreenTranslateHelper(
         private const val CHROME_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+        fun sanitizeForTranslation(raw: String): String {
+            return raw
+                .replace("\uFEFF", "")
+                .replace("\u200B", "")
+                .replace("\u200C", "")
+                .replace("\u200D", "")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]"), " ")
+                .trim()
+        }
+
+        private fun stripUnusualSymbols(raw: String): String {
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                val type = Character.getType(cp)
+                if (type != Character.OTHER_SYMBOL.toInt() &&
+                    type != Character.PRIVATE_USE.toInt() &&
+                    type != Character.SURROGATE.toInt()
+                ) {
+                    sb.appendCodePoint(cp)
+                }
+                i += Character.charCount(cp)
+            }
+            return sb.toString().replace(Regex("\\s{2,}"), " ").trim()
+        }
+
+        fun splitIntoTranslationChunks(text: String, maxChunkChars: Int = 900): List<String> {
+            if (text.length <= maxChunkChars) return listOf(text)
+            val chunks = ArrayList<String>()
+            val lines = text.split('\n')
+            val current = StringBuilder()
+            for (line in lines) {
+                val trimmed = line.trimEnd()
+                if (trimmed.length > maxChunkChars) {
+                    if (current.isNotEmpty()) {
+                        chunks.add(current.toString())
+                        current.setLength(0)
+                    }
+                    var start = 0
+                    while (start < trimmed.length) {
+                        var end = (start + maxChunkChars).coerceAtMost(trimmed.length)
+                        if (end < trimmed.length) {
+                            val lastSpace = trimmed.lastIndexOf(' ', end)
+                            if (lastSpace > start + 100) end = lastSpace
+                        }
+                        val piece = trimmed.substring(start, end).trim()
+                        if (piece.isNotEmpty()) chunks.add(piece)
+                        start = end
+                    }
+                } else {
+                    val extra = if (current.isEmpty()) trimmed.length else trimmed.length + 1
+                    if (current.length + extra > maxChunkChars && current.isNotEmpty()) {
+                        chunks.add(current.toString())
+                        current.setLength(0)
+                    }
+                    if (current.isNotEmpty()) current.append('\n')
+                    current.append(trimmed)
+                }
+            }
+            if (current.isNotEmpty()) chunks.add(current.toString())
+            return chunks.ifEmpty { listOf(text) }
+        }
+
         fun buildOfficialWebTranslateUrl(targetCode: String, text: String): String {
-            val encoded = URLEncoder.encode(text, "UTF-8")
+            val encoded = URLEncoder.encode(sanitizeForTranslation(text), "UTF-8").replace("+", "%20")
             return "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=$targetCode&q=$encoded"
         }
 
         fun buildWebappFallbackTranslateUrl(targetCode: String, text: String): String {
-            val encoded = URLEncoder.encode(text, "UTF-8")
+            val encoded = URLEncoder.encode(sanitizeForTranslation(text), "UTF-8").replace("+", "%20")
             return "https://translate.googleapis.com/translate_a/single?client=webapp&sl=auto&tl=$targetCode&dt=t&q=$encoded"
         }
 

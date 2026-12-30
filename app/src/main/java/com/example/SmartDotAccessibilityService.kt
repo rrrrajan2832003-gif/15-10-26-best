@@ -138,14 +138,8 @@ class SmartDotAccessibilityService : AccessibilityService() {
     }
 
     internal fun registerPrimaryClipListenerIfNeeded() {
-        if (isPrimaryClipListenerRegistered) return
-        val cm = clipboardManager ?: runCatching {
-            getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        }.getOrNull()?.also { clipboardManager = it } ?: return
-        runCatching {
-            cm.addPrimaryClipChangedListener(primaryClipChangedListener)
-            isPrimaryClipListenerRegistered = true
-        }
+        // Disabled intentionally to prevent Android 12+ "pasted from your clipboard" system toast.
+        // Clipboard is read strictly on explicit user Paste taps only.
     }
 
     private fun setupBackgroundShakeAndNotifications() {
@@ -373,47 +367,18 @@ class SmartDotAccessibilityService : AccessibilityService() {
                     val pkg = eventPkg ?: getActiveForegroundPackageName(packageName)
                     updateBankingShieldForPackage(pkg)
                 }
-                pollExternalClipboardIfTimestampAdvanced()
             }
-            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
-                val joinedText = event.text?.joinToString(" ")?.lowercase().orEmpty()
-                if (joinedText.contains("copied") || joinedText.contains("clipboard")) {
-                    if (!syncGlobalClipboard(requireTimestampChange = false, bypassTimestampDedupe = true)) {
-                        clipboardHandler.postDelayed({
-                            if (!isUserPaused) {
-                                syncGlobalClipboard(requireTimestampChange = false, bypassTimestampDedupe = true)
-                            }
-                        }, 140L)
-                    }
-                }
-            }
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED -> {
-                val clickedDesc = buildString {
-                    event.contentDescription?.let { append(it).append(' ') }
-                    event.text?.forEach { append(it).append(' ') }
-                }.lowercase()
-                if (clickedDesc.contains("copy")) {
-                    clipboardHandler.postDelayed({
-                        if (!isUserPaused) {
-                            syncGlobalClipboard(requireTimestampChange = false, bypassTimestampDedupe = true)
-                        }
-                    }, 120L)
-                } else {
-                    pollExternalClipboardIfTimestampAdvanced()
-                }
-            }
+            AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
-                pollExternalClipboardIfTimestampAdvanced()
+                // Intentionally do not auto-read primaryClip here to eliminate Android 12+ clipboard toast.
             }
         }
     }
 
     private fun pollExternalClipboardIfTimestampAdvanced() {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastClipboardEventPollMs < 250L) return
-        lastClipboardEventPollMs = now
-        syncGlobalClipboard(requireTimestampChange = true)
+        // No-op: automatic background clipboard polling disabled to prevent clipboard toast.
     }
 
     internal fun updateBankingShieldForPackage(pkg: String?) {
