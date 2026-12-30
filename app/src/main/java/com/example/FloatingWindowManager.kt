@@ -462,6 +462,7 @@ class FloatingWindowManager(
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            setTitle("SmartDot:$windowId")
         }
 
         var outsideMenuDismissHandler: ((MotionEvent) -> Unit)? = null
@@ -473,7 +474,7 @@ class FloatingWindowManager(
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             clipToOutline = true
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_NONE, null)
             bottomSwipeThresholdPx = 22f * density
             diagonalShrinkThresholdPx = 22f * density
             bottomLeftCornerZonePx = 48f * density
@@ -642,7 +643,7 @@ class FloatingWindowManager(
         val contentHost = FrameLayout(context).apply {
             tag = "fw_content_$windowId"
             setBackgroundColor(Color.WHITE)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_NONE, null)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -888,7 +889,7 @@ class FloatingWindowManager(
 
         val (innerView, cleanup) = contentBuilder(managed)
         managed.onCloseCleanup = cleanup
-        innerView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        innerView.setLayerType(View.LAYER_TYPE_NONE, null)
         contentHost.addView(
             innerView,
             FrameLayout.LayoutParams(
@@ -1030,7 +1031,7 @@ class FloatingWindowManager(
         })
 
         return try {
-            root.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            root.setLayerType(View.LAYER_TYPE_NONE, null)
             windowManager.addView(root, lp)
             root.requestFocus()
             activeWindows[windowId] = managed
@@ -1251,7 +1252,7 @@ class FloatingWindowManager(
         val bubble = FrameLayout(context).apply {
             tag = "fw_bubble_${managed.windowId}"
             contentDescription = "Restore ${managed.title}"
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_NONE, null)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#161822"))
@@ -1421,12 +1422,12 @@ class FloatingWindowManager(
                 }
             } else {
                 if (managed.isRemovedForShield) {
-                    managed.rootView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    managed.rootView.setLayerType(View.LAYER_TYPE_NONE, null)
                     runCatching { windowManager.addView(managed.rootView, managed.layoutParams) }
                     val bParams = managed.bubbleParams
                     val bubble = managed.bubbleView
                     if (bubble != null && bParams != null) {
-                        bubble.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        bubble.setLayerType(View.LAYER_TYPE_NONE, null)
                         runCatching { windowManager.addView(bubble, bParams) }
                     }
                     managed.isRemovedForShield = false

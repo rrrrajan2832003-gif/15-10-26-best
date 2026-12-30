@@ -927,7 +927,7 @@ class InlineTextOverlayController(
         root.viewTreeObserver.addOnGlobalLayoutListener(kbListener)
 
         return try {
-            root.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            root.setLayerType(View.LAYER_TYPE_NONE, null)
             windowManager.addView(root, overlayParams)
             root.requestFocus()
             ViewCompat.requestApplyInsets(root)

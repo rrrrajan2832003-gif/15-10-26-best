@@ -930,7 +930,7 @@ class FloatingService : Service() {
             true
         } else {
             try {
-                floatingView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                floatingView.setLayerType(View.LAYER_TYPE_NONE, null)
                 windowManager.addView(floatingView, params)
                 isFloatingViewAdded = true
                 true
@@ -2178,7 +2178,7 @@ class FloatingService : Service() {
             if (dotEnabled && ::floatingView.isInitialized && ::params.isInitialized) {
                 if (!isFloatingViewAdded && !floatingView.isAttachedToWindow) {
                     runCatching {
-                        floatingView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        floatingView.setLayerType(View.LAYER_TYPE_NONE, null)
                         windowManager.addView(floatingView, params)
                         isFloatingViewAdded = true
                     }
@@ -2196,7 +2196,7 @@ class FloatingService : Service() {
                 if (sb != null && sp != null) {
                     if (!isSidebarViewAdded && !sb.isAttachedToWindow) {
                         runCatching {
-                            sb.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                            sb.setLayerType(View.LAYER_TYPE_NONE, null)
                             windowManager.addView(sb, sp)
                             isSidebarViewAdded = true
                         }
@@ -2210,7 +2210,7 @@ class FloatingService : Service() {
             if (pill != null && pillLp != null) {
                 if (!pill.isAttachedToWindow) {
                     runCatching {
-                        pill.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        pill.setLayerType(View.LAYER_TYPE_NONE, null)
                         windowManager.addView(pill, pillLp)
                     }
                 }
@@ -2234,7 +2234,7 @@ class FloatingService : Service() {
             sp.y = computeSidebarY(yPercent, screenHeight, handleHeight, navExclusionPx)
             if (!isSidebarViewAdded && !sb.isAttachedToWindow) {
                 runCatching {
-                    sb.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    sb.setLayerType(View.LAYER_TYPE_NONE, null)
                     windowManager.addView(sb, sp)
                     isSidebarViewAdded = true
                 }
@@ -4565,7 +4565,7 @@ class FloatingService : Service() {
             pill.visibility = View.GONE
             return
         }
-        pill.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        pill.setLayerType(View.LAYER_TYPE_NONE, null)
         runCatching { windowManager.addView(pill, pillParams) }.onFailure {
             stopRecordingPillView = null
             stopRecordingPillParams = null
@@ -4942,7 +4942,7 @@ class FloatingService : Service() {
         musicMiniPlayBtn = btnPlayPause
         musicMiniPillView = pill
         musicMiniPillParams = lp
-        pill.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        pill.setLayerType(View.LAYER_TYPE_NONE, null)
         runCatching { windowManager.addView(pill, lp) }.onFailure {
             removeMusicMiniPill()
         }
@@ -5036,7 +5036,7 @@ class FloatingService : Service() {
         }
 
         try {
-            dialogView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            dialogView.setLayerType(View.LAYER_TYPE_NONE, null)
             windowManager.addView(dialogView, dialogParams)
         } catch (e: Exception) {
             Log.e("FloatingService", "Hosting accessibility permissions overlay failed", e)
@@ -5611,7 +5611,7 @@ class FloatingService : Service() {
         }
 
         try {
-            handle.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            handle.setLayerType(View.LAYER_TYPE_NONE, null)
             windowManager.addView(handle, sparams)
             isSidebarViewAdded = true
         } catch (e: Exception) {

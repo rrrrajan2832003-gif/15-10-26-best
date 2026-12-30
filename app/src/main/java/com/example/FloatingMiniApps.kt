@@ -1548,7 +1548,7 @@ object FloatingMiniApps {
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.WHITE)
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setLayerType(View.LAYER_TYPE_NONE, null)
                 setPadding(0, 0, 0, 0)
             }
 
@@ -1590,7 +1590,7 @@ object FloatingMiniApps {
 
             val webHost = FrameLayout(context).apply {
                 setBackgroundColor(Color.WHITE)
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setLayerType(View.LAYER_TYPE_NONE, null)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     0,
