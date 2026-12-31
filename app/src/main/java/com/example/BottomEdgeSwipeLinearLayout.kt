@@ -285,7 +285,7 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                 }
             }
         }
-        if (view is EditText) return true
+        if (view is EditText || view is android.webkit.WebView) return true
         val tagStr = view.tag as? String ?: return false
         return tagStr.startsWith("fw_btn_")
     }

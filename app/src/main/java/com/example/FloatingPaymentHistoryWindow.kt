@@ -1,10 +1,16 @@
 package com.example
 
 import android.Manifest
+import android.app.DatePickerDialog
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.provider.Telephony
 import android.text.Editable
 import android.text.TextUtils
@@ -13,12 +19,14 @@ import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,19 +34,33 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.regex.Pattern
+import kotlin.math.abs
 
 /**
- * Item 5: Floating Payment History Tracker.
- * Gracefully requests READ_SMS when opened, parses device transaction SMS messages from
- * Telephony.Sms.Inbox, highlights Navi, Google Pay (GPay), WhatsApp Pay, and Bank UPI alerts
- * with exact amount, date, time, merchant/sender, and total credit/debit summary.
+ * 100% Real Floating Payment History Tracker (Zero Fake/Dummy Data):
+ * - Full Telephony.Sms.Inbox scan (no 600-row cap) + real-time NotificationListenerService hook
+ *   covering Navi, GPay, WhatsApp Pay, PhonePe, Paytm, BHIM, and all Bank/UPI alerts.
+ * - Optional GPS/Geocoder place tagging for live payment alerts (graceful ACCESS_FINE_LOCATION request).
+ * - Fast Date filters: Today, Yesterday, Last 7 Days, Last 28 Days, Last 90 Days, Custom Date Picker.
+ * - Runs all IO & filtering off the main thread with debounced search for smooth first-tap response.
  */
 object FloatingPaymentHistoryWindow {
 
     enum class TxType { CREDIT, DEBIT }
+
+    private enum class DateRangeFilter(val label: String) {
+        TODAY("Today"),
+        YESTERDAY("Yesterday"),
+        LAST_7("7 Days"),
+        LAST_28("28 Days"),
+        LAST_90("90 Days"),
+        ALL_TIME("All"),
+        CUSTOM("Custom Date")
+    }
 
     data class PaymentTx(
         val id: Long,
@@ -48,7 +70,9 @@ object FloatingPaymentHistoryWindow {
         val type: TxType,
         val amount: Double,
         val timestampMs: Long,
-        val snippet: String
+        val snippet: String,
+        val locationLabel: String? = null,
+        val origin: String = "SMS"
     )
 
     private val AMOUNT_PATTERN = Pattern.compile(
@@ -57,11 +81,12 @@ object FloatingPaymentHistoryWindow {
     )
     private val DEBIT_KEYWORDS = listOf(
         "debited", "debit", "spent", "paid to", "sent rs", "sent inr", "sent ₹",
-        "withdrawn", "purchase", "payment of", "deducted", "transferred to", "autopay"
+        "withdrawn", "purchase", "payment of", "deducted", "transferred to", "autopay",
+        "you paid", "paid ₹", "paid rs", "paid inr"
     )
     private val CREDIT_KEYWORDS = listOf(
         "credited", "credit", "received", "deposited", "refund", "cashback",
-        "paid you", "sent you", "salary", "reversed"
+        "paid you", "sent you", "salary", "reversed", "received ₹", "received rs", "received inr"
     )
     private val MERCHANT_PATTERNS = listOf(
         Pattern.compile("(?:to|at|towards|for|merchant)\\s+([A-Za-z0-9 &._-]{2,28})(?:\\s+on|\\s+ref|\\s+upi|\\s+via|\\.|,|$)", Pattern.CASE_INSENSITIVE),
@@ -85,7 +110,9 @@ object FloatingPaymentHistoryWindow {
             val d = context.resources.displayMetrics.density
             fun dp(v: Float) = (v * d).toInt()
             val themedCtx = ContextThemeWrapper(context, android.R.style.Theme_DeviceDefault)
+            val mainHandler = Handler(Looper.getMainLooper())
             val dateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            val shortDateFmt = SimpleDateFormat("dd MMM", Locale.getDefault())
             val timeFmt = SimpleDateFormat("hh:mm a", Locale.getDefault())
             val rupeeFmt = NumberFormat.getNumberInstance(Locale("en", "IN")).apply {
                 maximumFractionDigits = 2
@@ -93,7 +120,11 @@ object FloatingPaymentHistoryWindow {
             }
 
             var allTxs = emptyList<PaymentTx>()
-            var activeFilter = "ALL"
+            var activeSourceFilter = "ALL"
+            var activeDateFilter = DateRangeFilter.LAST_28
+            var customDayStartMs = 0L
+            var customDayEndMs = 0L
+            var searchDebounce: Runnable? = null
 
             val root = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -101,9 +132,10 @@ object FloatingPaymentHistoryWindow {
                 setPadding(dp(10f), dp(8f), dp(10f), dp(18f))
             }
 
-            // Credit / Debit Summary Card
+            // Credit / Debit Summary Card + Refresh
             val summaryRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -112,13 +144,13 @@ object FloatingPaymentHistoryWindow {
             fun makeSummaryBox(label: String, colorHex: String): Pair<LinearLayout, TextView> {
                 val tvVal = TextView(context).apply {
                     text = "₹0"
-                    textSize = 13.5f
+                    textSize = 13f
                     setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
                     setTextColor(Color.parseColor(colorHex))
                 }
                 val box = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                    setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(8f).toFloat()
                         setColor(Color.parseColor("#1E293B"))
@@ -133,15 +165,29 @@ object FloatingPaymentHistoryWindow {
                 }
                 return box to tvVal
             }
-            val (creditBox, tvCreditTotal) = makeSummaryBox("Total Credit", "#34D399")
-            (creditBox.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(6f)
-            val (debitBox, tvDebitTotal) = makeSummaryBox("Total Debit", "#F87171")
+            val (creditBox, tvCreditTotal) = makeSummaryBox("Credit", "#34D399")
+            (creditBox.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(5f)
+            val (debitBox, tvDebitTotal) = makeSummaryBox("Debit", "#F87171")
+            (debitBox.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(5f)
+            val btnRefresh = TextView(context).apply {
+                text = "↻"
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setTextColor(Color.BLACK)
+                contentDescription = "Refresh payment history"
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8f).toFloat()
+                    setColor(accentColor)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(36f), dp(42f))
+            }
             summaryRow.addView(creditBox)
             summaryRow.addView(debitBox)
+            summaryRow.addView(btnRefresh)
 
             // Search box
             val etSearch = EditText(themedCtx).apply {
-                hint = "Search Navi, GPay, WhatsApp, merchant..."
+                hint = "Search Navi, GPay, WhatsApp, bank, place..."
                 setTextColor(Color.WHITE)
                 setHintTextColor(Color.parseColor("#64748B"))
                 textSize = 11.5f
@@ -155,8 +201,8 @@ object FloatingPaymentHistoryWindow {
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(35f)
-                ).apply { bottomMargin = dp(6f) }
+                    dp(34f)
+                ).apply { bottomMargin = dp(5f) }
                 setOnTouchListener { v, ev ->
                     if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                         manager.ensureInputFocusFlags(managed)
@@ -166,16 +212,38 @@ object FloatingPaymentHistoryWindow {
                 }
             }
 
-            // Filter Chips Row
+            // Date Filter Chips Row
+            val dateScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4f) }
+            }
+            val dateRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            dateScroll.addView(dateRow)
+
+            // Source/Type Filter Chips Row
             val filterScroll = HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(6f) }
+                ).apply { bottomMargin = dp(5f) }
             }
             val filterRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
             filterScroll.addView(filterRow)
+
+            // Status / Permissions strip (compact, clickable first tap)
+            val permBannerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(5f) }
+            }
 
             val listContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -194,55 +262,83 @@ object FloatingPaymentHistoryWindow {
                 addView(listContainer)
             }
 
-            val chipViews = LinkedHashMap<String, TextView>()
-            fun styleChips() {
-                chipViews.forEach { (key, tv) ->
-                    val selected = key == activeFilter
-                    tv.setTextColor(if (selected) Color.BLACK else Color.WHITE)
+            val dateChipViews = LinkedHashMap<DateRangeFilter, TextView>()
+            val sourceChipViews = LinkedHashMap<String, TextView>()
+
+            fun styleDateChips() {
+                dateChipViews.forEach { (filter, tv) ->
+                    val selected = filter == activeDateFilter
+                    tv.setTextColor(if (selected) Color.BLACK else Color.parseColor("#E2E8F0"))
+                    tv.text = if (filter == DateRangeFilter.CUSTOM && customDayStartMs > 0L) {
+                        "📅 ${shortDateFmt.format(Date(customDayStartMs))}"
+                    } else if (filter == DateRangeFilter.CUSTOM) {
+                        "📅 Custom"
+                    } else {
+                        filter.label
+                    }
                     tv.background = GradientDrawable().apply {
-                        cornerRadius = dp(12f).toFloat()
+                        cornerRadius = dp(10f).toFloat()
                         setColor(if (selected) accentColor else Color.parseColor("#1E293B"))
                     }
                 }
             }
 
-            fun renderList() {
-                listContainer.removeAllViews()
-                val query = etSearch.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                val filtered = allTxs.filter { tx ->
-                    val matchesFilter = when (activeFilter) {
-                        "CREDIT" -> tx.type == TxType.CREDIT
-                        "DEBIT" -> tx.type == TxType.DEBIT
-                        "NAVI" -> tx.sourceTag.equals("Navi", true)
-                        "GPAY" -> tx.sourceTag.equals("GPay", true)
-                        "WHATSAPP" -> tx.sourceTag.equals("WhatsApp Pay", true)
-                        else -> true
+            fun styleSourceChips() {
+                sourceChipViews.forEach { (key, tv) ->
+                    val selected = key == activeSourceFilter
+                    tv.setTextColor(if (selected) Color.BLACK else Color.WHITE)
+                    tv.background = GradientDrawable().apply {
+                        cornerRadius = dp(10f).toFloat()
+                        setColor(if (selected) Color.parseColor("#38BDF8") else Color.parseColor("#1E293B"))
                     }
-                    val matchesQuery = query.isEmpty() ||
-                        tx.merchant.lowercase(Locale.ROOT).contains(query) ||
-                        tx.sourceTag.lowercase(Locale.ROOT).contains(query) ||
-                        tx.sender.lowercase(Locale.ROOT).contains(query) ||
-                        tx.snippet.lowercase(Locale.ROOT).contains(query)
-                    matchesFilter && matchesQuery
                 }
+            }
 
-                val totalCredit = filtered.filter { it.type == TxType.CREDIT }.sumOf { it.amount }
-                val totalDebit = filtered.filter { it.type == TxType.DEBIT }.sumOf { it.amount }
+            fun computeDateBounds(): Pair<Long, Long> {
+                val cal = Calendar.getInstance()
+                val nowMs = System.currentTimeMillis()
+                cal.set(Calendar.HOUR_OF_DAY, 0)
+                cal.set(Calendar.MINUTE, 0)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+                val todayStart = cal.timeInMillis
+                return when (activeDateFilter) {
+                    DateRangeFilter.TODAY -> todayStart to nowMs
+                    DateRangeFilter.YESTERDAY -> (todayStart - 86_400_000L) to (todayStart - 1L)
+                    DateRangeFilter.LAST_7 -> (todayStart - 6L * 86_400_000L) to nowMs
+                    DateRangeFilter.LAST_28 -> (todayStart - 27L * 86_400_000L) to nowMs
+                    DateRangeFilter.LAST_90 -> (todayStart - 89L * 86_400_000L) to nowMs
+                    DateRangeFilter.ALL_TIME -> 0L to Long.MAX_VALUE
+                    DateRangeFilter.CUSTOM -> {
+                        if (customDayStartMs > 0L) customDayStartMs to customDayEndMs
+                        else 0L to Long.MAX_VALUE
+                    }
+                }
+            }
+
+            fun renderFilteredRows(filtered: List<PaymentTx>, totalCredit: Double, totalDebit: Double) {
                 tvCreditTotal.text = "₹${rupeeFmt.format(totalCredit)}"
                 tvDebitTotal.text = "₹${rupeeFmt.format(totalDebit)}"
+                listContainer.removeAllViews()
 
                 if (filtered.isEmpty()) {
                     listContainer.addView(TextView(context).apply {
-                        text = if (allTxs.isEmpty()) "No transaction SMS found." else "No matching transactions."
-                        textSize = 12f
+                        text = if (allTxs.isEmpty()) {
+                            "No real transactions found yet.\nGrant SMS & Notification access above to capture Navi, GPay, WhatsApp & Bank payments."
+                        } else {
+                            "No transactions in this filter/date range."
+                        }
+                        textSize = 11.5f
                         setTextColor(Color.parseColor("#94A3B8"))
                         gravity = Gravity.CENTER
-                        setPadding(dp(12f), dp(24f), dp(12f), dp(24f))
+                        setPadding(dp(12f), dp(22f), dp(12f), dp(22f))
                     })
                     return
                 }
 
-                filtered.forEach { tx ->
+                // Cap rendered views to 250 newest matching entries for silky-smooth scrolling
+                val displaySlice = if (filtered.size > 250) filtered.subList(0, 250) else filtered
+                displaySlice.forEach { tx ->
                     val isCredit = tx.type == TxType.CREDIT
                     val badgeColor = when (tx.sourceTag) {
                         "Navi" -> "#8B5CF6"
@@ -250,12 +346,14 @@ object FloatingPaymentHistoryWindow {
                         "WhatsApp Pay" -> "#22C55E"
                         "PhonePe" -> "#A855F7"
                         "Paytm" -> "#06B6D4"
-                        else -> "#64748B"
+                        "BHIM" -> "#F59E0B"
+                        "Amazon Pay" -> "#F97316"
+                        else -> "#475569"
                     }
                     val row = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                        setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
                         background = GradientDrawable().apply {
                             cornerRadius = dp(8f).toFloat()
                             setColor(Color.parseColor("#1E293B"))
@@ -263,7 +361,7 @@ object FloatingPaymentHistoryWindow {
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(5f) }
+                        ).apply { bottomMargin = dp(4f) }
                     }
                     val left = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
@@ -292,16 +390,17 @@ object FloatingPaymentHistoryWindow {
                     })
                     titleRow.addView(TextView(context).apply {
                         text = tx.merchant
-                        textSize = 12f
+                        textSize = 11.5f
                         setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
                         setTextColor(Color.WHITE)
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                     })
                     val date = Date(tx.timestampMs)
+                    val placeSuffix = if (!tx.locationLabel.isNullOrBlank()) " • 📍 ${tx.locationLabel}" else ""
                     val tvMeta = TextView(context).apply {
-                        text = "${dateFmt.format(date)} • ${timeFmt.format(date)}"
-                        textSize = 10f
+                        text = "${dateFmt.format(date)} • ${timeFmt.format(date)}$placeSuffix"
+                        textSize = 9.5f
                         setTextColor(Color.parseColor("#94A3B8"))
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
@@ -320,7 +419,204 @@ object FloatingPaymentHistoryWindow {
                     row.addView(tvAmount)
                     listContainer.addView(row)
                 }
+
+                if (filtered.size > 250) {
+                    listContainer.addView(TextView(context).apply {
+                        text = "Showing newest 250 of ${filtered.size} transactions. Use search or date filters to narrow."
+                        textSize = 10f
+                        setTextColor(Color.parseColor("#64748B"))
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8f), dp(8f), dp(8f), dp(12f))
+                    })
+                }
             }
+
+            fun applyFiltersAsync() {
+                val query = etSearch.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val sourceSnap = activeSourceFilter
+                val (startMs, endMs) = computeDateBounds()
+                val snapshot = allTxs
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        val filtered = snapshot.filter { tx ->
+                            val matchesDate = tx.timestampMs in startMs..endMs
+                            if (!matchesDate) return@filter false
+                            val matchesSource = when (sourceSnap) {
+                                "CREDIT" -> tx.type == TxType.CREDIT
+                                "DEBIT" -> tx.type == TxType.DEBIT
+                                "NAVI" -> tx.sourceTag.equals("Navi", true)
+                                "GPAY" -> tx.sourceTag.equals("GPay", true)
+                                "WHATSAPP" -> tx.sourceTag.equals("WhatsApp Pay", true)
+                                "PHONEPE" -> tx.sourceTag.equals("PhonePe", true)
+                                "PAYTM" -> tx.sourceTag.equals("Paytm", true)
+                                else -> true
+                            }
+                            if (!matchesSource) return@filter false
+                            query.isEmpty() ||
+                                tx.merchant.lowercase(Locale.ROOT).contains(query) ||
+                                tx.sourceTag.lowercase(Locale.ROOT).contains(query) ||
+                                tx.sender.lowercase(Locale.ROOT).contains(query) ||
+                                tx.snippet.lowercase(Locale.ROOT).contains(query) ||
+                                tx.locationLabel.orEmpty().lowercase(Locale.ROOT).contains(query)
+                        }
+                        val credit = filtered.filter { it.type == TxType.CREDIT }.sumOf { it.amount }
+                        val debit = filtered.filter { it.type == TxType.DEBIT }.sumOf { it.amount }
+                        Triple(filtered, credit, debit)
+                    }
+                    renderFilteredRows(result.first, result.second, result.third)
+                }
+            }
+
+            fun makeMiniPermChip(label: String, bgHex: String, onClick: () -> Unit): TextView {
+                return TextView(context).apply {
+                    text = label
+                    textSize = 10f
+                    setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(6f).toFloat()
+                        setColor(Color.parseColor(bgHex))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(5f) }
+                    setOnClickListener { onClick() }
+                }
+            }
+
+            lateinit var loadAllTransactions: () -> Unit
+
+            fun refreshPermissionBanner() {
+                permBannerRow.removeAllViews()
+                val hasSms = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_SMS
+                ) == PackageManager.PERMISSION_GRANTED
+                val hasLoc = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+                val hasNotif = PaymentNotificationListenerService.isNotificationAccessEnabled(context)
+
+                if (!hasSms) {
+                    permBannerRow.addView(makeMiniPermChip("Allow SMS", "#2563EB") {
+                        MediaPermissionActivity.launchPermissionPrompt(
+                            context,
+                            arrayOf(Manifest.permission.READ_SMS)
+                        ) { ok ->
+                            refreshPermissionBanner()
+                            if (ok) loadAllTransactions()
+                        }
+                    })
+                }
+                if (!hasNotif) {
+                    permBannerRow.addView(makeMiniPermChip("Live Alerts", "#7C3AED") {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            })
+                            Toast.makeText(context, "Enable SmartDot for real-time Navi/GPay/WhatsApp alerts", Toast.LENGTH_SHORT).show()
+                        }
+                    })
+                }
+                if (!hasLoc) {
+                    permBannerRow.addView(makeMiniPermChip("📍 Location", "#0F766E") {
+                        MediaPermissionActivity.launchPermissionPrompt(
+                            context,
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        ) {
+                            refreshPermissionBanner()
+                        }
+                    })
+                }
+                permBannerRow.visibility = if (permBannerRow.childCount > 0) View.VISIBLE else View.GONE
+            }
+
+            loadAllTransactions = {
+                listContainer.removeAllViews()
+                listContainer.addView(TextView(context).apply {
+                    text = "Scanning all SMS & live payment alerts..."
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12f), dp(22f), dp(12f), dp(22f))
+                })
+                scope.launch {
+                    val combined = withContext(Dispatchers.IO) {
+                        val hasSms = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.READ_SMS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val smsTxs = if (hasSms) readAllPaymentSms(context) else emptyList()
+                        val notifTxs = PaymentNotificationListenerService.loadStoredNotificationTransactions(context)
+                        mergeAndDedupeTransactions(notifTxs, smsTxs)
+                    }
+                    allTxs = combined
+                    refreshPermissionBanner()
+                    applyFiltersAsync()
+                }
+            }
+
+            fun openCustomDatePicker() {
+                val cal = Calendar.getInstance()
+                val dialog = DatePickerDialog(
+                    themedCtx,
+                    { _, year, month, dayOfMonth ->
+                        val startCal = Calendar.getInstance().apply {
+                            set(year, month, dayOfMonth, 0, 0, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        val endCal = Calendar.getInstance().apply {
+                            set(year, month, dayOfMonth, 23, 59, 59)
+                            set(Calendar.MILLISECOND, 999)
+                        }
+                        customDayStartMs = startCal.timeInMillis
+                        customDayEndMs = endCal.timeInMillis
+                        activeDateFilter = DateRangeFilter.CUSTOM
+                        styleDateChips()
+                        applyFiltersAsync()
+                    },
+                    cal.get(Calendar.YEAR),
+                    cal.get(Calendar.MONTH),
+                    cal.get(Calendar.DAY_OF_MONTH)
+                )
+                if (context !is android.app.Activity) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        dialog.window?.setType(WindowManager.LayoutParams.TYPE_PHONE)
+                    }
+                }
+                runCatching { dialog.show() }
+            }
+
+            DateRangeFilter.values().forEach { filter ->
+                val chip = TextView(context).apply {
+                    text = if (filter == DateRangeFilter.CUSTOM) "📅 Custom" else filter.label
+                    textSize = 10f
+                    setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                    setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(4f) }
+                    setOnClickListener {
+                        if (filter == DateRangeFilter.CUSTOM) {
+                            openCustomDatePicker()
+                        } else {
+                            activeDateFilter = filter
+                            styleDateChips()
+                            applyFiltersAsync()
+                        }
+                    }
+                }
+                dateChipViews[filter] = chip
+                dateRow.addView(chip)
+            }
+            styleDateChips()
 
             listOf(
                 "ALL" to "All",
@@ -328,102 +624,81 @@ object FloatingPaymentHistoryWindow {
                 "DEBIT" to "Debit",
                 "NAVI" to "Navi",
                 "GPAY" to "GPay",
-                "WHATSAPP" to "WhatsApp"
+                "WHATSAPP" to "WhatsApp",
+                "PHONEPE" to "PhonePe",
+                "PAYTM" to "Paytm"
             ).forEach { (key, label) ->
                 val chip = TextView(context).apply {
                     text = label
-                    textSize = 10.5f
+                    textSize = 10f
                     setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                    setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                    setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = dp(5f) }
+                    ).apply { marginEnd = dp(4f) }
                     setOnClickListener {
-                        activeFilter = key
-                        styleChips()
-                        renderList()
+                        activeSourceFilter = key
+                        styleSourceChips()
+                        applyFiltersAsync()
                     }
                 }
-                chipViews[key] = chip
+                sourceChipViews[key] = chip
                 filterRow.addView(chip)
             }
-            styleChips()
+            styleSourceChips()
+
+            btnRefresh.setOnClickListener {
+                loadAllTransactions()
+            }
 
             etSearch.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) { renderList() }
+                override fun afterTextChanged(s: Editable?) {
+                    searchDebounce?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable { applyFiltersAsync() }
+                    searchDebounce = r
+                    mainHandler.postDelayed(r, 180L)
+                }
             })
-
-            fun loadTransactions() {
-                listContainer.removeAllViews()
-                listContainer.addView(TextView(context).apply {
-                    text = "Scanning SMS transactions..."
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    gravity = Gravity.CENTER
-                    setPadding(dp(12f), dp(24f), dp(12f), dp(24f))
-                })
-                scope.launch {
-                    val parsed = withContext(Dispatchers.IO) { readPaymentSms(context) }
-                    allTxs = parsed
-                    renderList()
-                }
-            }
-
-            fun checkPermissionAndLoad() {
-                val hasSms = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.READ_SMS
-                ) == PackageManager.PERMISSION_GRANTED
-                if (hasSms) {
-                    loadTransactions()
-                } else {
-                    listContainer.removeAllViews()
-                    listContainer.addView(TextView(context).apply {
-                        text = "Allow SMS access to automatically list Navi, GPay, WhatsApp Pay & Bank UPI Debit/Credit history."
-                        textSize = 12f
-                        setTextColor(Color.parseColor("#CBD5E1"))
-                        gravity = Gravity.CENTER
-                        setPadding(dp(12f), dp(18f), dp(12f), dp(10f))
-                    })
-                    listContainer.addView(Button(context).apply {
-                        text = "Grant SMS Permission"
-                        textSize = 12f
-                        isAllCaps = false
-                        setTextColor(Color.BLACK)
-                        backgroundTintList = null
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(8f).toFloat()
-                            setColor(accentColor)
-                        }
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            dp(40f)
-                        ).apply { gravity = Gravity.CENTER_HORIZONTAL }
-                        setOnClickListener {
-                            MediaPermissionActivity.launchPermissionPrompt(
-                                context,
-                                arrayOf(Manifest.permission.READ_SMS)
-                            ) { granted ->
-                                if (granted) loadTransactions()
-                            }
-                        }
-                    })
-                }
-            }
 
             root.addView(summaryRow)
             root.addView(etSearch)
+            root.addView(dateScroll)
             root.addView(filterScroll)
+            root.addView(permBannerRow)
             root.addView(listScroll)
-            checkPermissionAndLoad()
-            root to {}
+            refreshPermissionBanner()
+            loadAllTransactions()
+            root to {
+                searchDebounce?.let { mainHandler.removeCallbacks(it) }
+            }
         }
     }
 
-    private fun readPaymentSms(context: Context): List<PaymentTx> {
+    private fun mergeAndDedupeTransactions(
+        notifTxs: List<PaymentTx>,
+        smsTxs: List<PaymentTx>
+    ): List<PaymentTx> {
+        val merged = ArrayList<PaymentTx>(notifTxs.size + smsTxs.size)
+        merged.addAll(notifTxs)
+        for (sms in smsTxs) {
+            val dupIdx = merged.indexOfFirst { existing ->
+                existing.type == sms.type &&
+                    abs(existing.amount - sms.amount) < 0.01 &&
+                    abs(existing.timestampMs - sms.timestampMs) <= 180_000L
+            }
+            if (dupIdx < 0) {
+                merged.add(sms)
+            } else if (merged[dupIdx].locationLabel.isNullOrBlank() && !sms.locationLabel.isNullOrBlank()) {
+                merged[dupIdx] = merged[dupIdx].copy(locationLabel = sms.locationLabel)
+            }
+        }
+        return merged.sortedByDescending { it.timestampMs }
+    }
+
+    private fun readAllPaymentSms(context: Context): List<PaymentTx> {
         val out = ArrayList<PaymentTx>()
         val projection = arrayOf(
             Telephony.Sms._ID,
@@ -443,9 +718,8 @@ object FloatingPaymentHistoryWindow {
                 val addrIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
                 val bodyIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.BODY)
                 val dateIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.DATE)
-                var scanned = 0
-                while (cursor.moveToNext() && scanned < 600) {
-                    scanned++
+                // Full inbox scan (no small row limit)
+                while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
                     val sender = cursor.getString(addrIdx).orEmpty()
                     val body = cursor.getString(bodyIdx).orEmpty()
@@ -486,6 +760,8 @@ object FloatingPaymentHistoryWindow {
             combined.contains("whatsapp") || combined.contains("wa pay") -> "WhatsApp Pay"
             combined.contains("phonepe") || combined.contains("ybl") -> "PhonePe"
             combined.contains("paytm") -> "Paytm"
+            combined.contains("bhim") -> "BHIM"
+            combined.contains("amazon pay") || combined.contains("apl") -> "Amazon Pay"
             else -> "Bank UPI"
         }
 
@@ -512,7 +788,8 @@ object FloatingPaymentHistoryWindow {
             type = type,
             amount = amount,
             timestampMs = dateMs,
-            snippet = body.replace('\n', ' ').trim()
+            snippet = body.replace('\n', ' ').trim(),
+            origin = "SMS"
         )
     }
 }

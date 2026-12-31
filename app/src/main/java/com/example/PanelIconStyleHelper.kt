@@ -1033,20 +1033,20 @@ object PanelIconStyleHelper {
 
         val inputBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10f * density
+            cornerRadius = 18f * density
             if (isLight) {
                 setColor(Color.parseColor("#F1F5F9"))
-                setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#CBD5E1"))
+                setStroke((1.2f * density).toInt().coerceAtLeast(1), Color.parseColor("#94A3B8"))
             } else {
                 setColor(Color.argb(235, 30, 41, 59))
-                setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(120, 100, 116, 139))
+                setStroke((1.2f * density).toInt().coerceAtLeast(1), accentColor)
             }
         }
-        etWordBrowserAiQuestion.background = null
+        etWordBrowserAiQuestion.background = inputBg
         etWordBrowserAiQuestion.setTextColor(primaryTextColor)
         etWordBrowserAiQuestion.setHintTextColor(hintTextColor)
 
-        etCutoutBrowserAiQuestion.background = null
+        etCutoutBrowserAiQuestion.background = inputBg.constantState?.newDrawable()?.mutate() ?: inputBg
         etCutoutBrowserAiQuestion.setTextColor(primaryTextColor)
         etCutoutBrowserAiQuestion.setHintTextColor(hintTextColor)
 

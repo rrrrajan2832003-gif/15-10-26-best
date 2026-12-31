@@ -26,6 +26,7 @@ import android.speech.tts.TextToSpeech
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.ActionMode
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Menu
@@ -52,6 +53,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -659,40 +661,36 @@ object FloatingMiniApps {
                 if (menu == null) return
                 evaluateJavascript("window.__smartDotHidePasteChip && window.__smartDotHidePasteChip();", null)
                 val hasImg = hasClipboardImageQuick(context)
-                if (!hasImg) return
-                var alreadyHasPaste = false
-                for (i in 0 until menu.size()) {
-                    val item = menu.getItem(i)
-                    val titleStr = item?.title?.toString()?.trim().orEmpty()
-                    if (item?.itemId == android.R.id.paste ||
-                        item?.itemId == SMART_DOT_PASTE_IMAGE_MENU_ID ||
-                        titleStr.equals("Paste", ignoreCase = true)
-                    ) {
-                        alreadyHasPaste = true
-                        break
-                    }
+                if (!hasImg) {
+                    menu.removeItem(SMART_DOT_PASTE_IMAGE_MENU_ID)
+                    return
                 }
-                if (!alreadyHasPaste) {
-                    menu.add(Menu.NONE, SMART_DOT_PASTE_IMAGE_MENU_ID, 0, "Paste").apply {
+                if (menu.findItem(SMART_DOT_PASTE_IMAGE_MENU_ID) == null) {
+                    menu.add(Menu.NONE, SMART_DOT_PASTE_IMAGE_MENU_ID, Menu.FIRST + 3, "Paste Image").apply {
                         setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                     }
                 }
             }
 
+            fun triggerClipboardImagePaste(): Boolean {
+                if (!shouldThrottlePasteAction()) {
+                    val b64 = readClipboardImageBase64(context)
+                    if (!b64.isNullOrEmpty()) {
+                        evaluateJavascript(getBase64ClipboardPasteScript(b64), null)
+                        return true
+                    }
+                }
+                return false
+            }
+
             fun handleItemClick(mode: ActionMode?, item: MenuItem?): Boolean {
                 if (item == null) return false
-                val isPasteItem = item.itemId == SMART_DOT_PASTE_IMAGE_MENU_ID ||
-                    item.itemId == android.R.id.paste ||
-                    item.title?.toString()?.trim().equals("Paste", ignoreCase = true)
-                if (isPasteItem && hasClipboardImageQuick(context)) {
-                    if (!shouldThrottlePasteAction()) {
-                        val b64 = readClipboardImageBase64(context)
-                        if (!b64.isNullOrEmpty()) {
-                            evaluateJavascript(getBase64ClipboardPasteScript(b64), null)
-                            mode?.finish()
-                            return true
-                        }
-                    } else {
+                val isExplicitPasteImage = item.itemId == SMART_DOT_PASTE_IMAGE_MENU_ID
+                val isNativePasteForImageOnly = item.itemId == android.R.id.paste &&
+                    hasClipboardImageQuick(context) &&
+                    !hasClipboardTextQuick(context)
+                if (isExplicitPasteImage || isNativePasteForImageOnly) {
+                    if (triggerClipboardImagePaste() || isExplicitPasteImage) {
                         mode?.finish()
                         return true
                     }
@@ -753,12 +751,88 @@ object FloatingMiniApps {
             }
         }
 
+        private fun showFallbackEditPopupMenu(callback: ActionMode.Callback?) {
+            if (callback == null) return
+            post {
+                runCatching {
+                    val popup = PopupMenu(context, this)
+                    val menu = popup.menu
+                    menu.add(Menu.NONE, android.R.id.cut, 1, "Cut")
+                    menu.add(Menu.NONE, android.R.id.copy, 2, "Copy")
+                    menu.add(Menu.NONE, android.R.id.paste, 3, "Paste")
+                    if (enableClipboardImageActionMode && hasClipboardImageQuick(context)) {
+                        menu.add(Menu.NONE, SMART_DOT_PASTE_IMAGE_MENU_ID, 4, "Paste Image")
+                    }
+                    menu.add(Menu.NONE, android.R.id.selectAll, 5, "Select All")
+                    popup.setOnMenuItemClickListener { item ->
+                        when (item.itemId) {
+                            SMART_DOT_PASTE_IMAGE_MENU_ID -> {
+                                val b64 = readClipboardImageBase64(context)
+                                if (!b64.isNullOrEmpty() && !shouldThrottlePasteAction()) {
+                                    evaluateJavascript(getBase64ClipboardPasteScript(b64), null)
+                                }
+                                true
+                            }
+                            android.R.id.cut -> {
+                                evaluateJavascript("document.execCommand('cut');", null)
+                                true
+                            }
+                            android.R.id.copy -> {
+                                evaluateJavascript("document.execCommand('copy');", null)
+                                true
+                            }
+                            android.R.id.paste -> {
+                                if (enableClipboardImageActionMode &&
+                                    hasClipboardImageQuick(context) &&
+                                    !hasClipboardTextQuick(context)
+                                ) {
+                                    val b64 = readClipboardImageBase64(context)
+                                    if (!b64.isNullOrEmpty() && !shouldThrottlePasteAction()) {
+                                        evaluateJavascript(getBase64ClipboardPasteScript(b64), null)
+                                    }
+                                } else {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val clipText = runCatching {
+                                        cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    }.getOrNull().orEmpty()
+                                    if (clipText.isNotEmpty()) {
+                                        val safeTxt = JSONObject.quote(clipText)
+                                        evaluateJavascript(
+                                            "(function(){var t=$safeTxt;if(!document.execCommand('insertText',false,t)){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){var s=el.selectionStart||0,e=el.selectionEnd||0;el.value=el.value.slice(0,s)+t+el.value.slice(e);el.dispatchEvent(new Event('input',{bubbles:true}));}}})();",
+                                            null
+                                        )
+                                    } else {
+                                        evaluateJavascript("document.execCommand('paste');", null)
+                                    }
+                                }
+                                true
+                            }
+                            android.R.id.selectAll -> {
+                                evaluateJavascript("document.execCommand('selectAll');", null)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                    popup.show()
+                }
+            }
+        }
+
         override fun startActionMode(callback: ActionMode.Callback?): ActionMode? {
-            return super.startActionMode(wrapActionModeCallback(callback))
+            val wrapped = wrapActionModeCallback(callback)
+            return super.startActionMode(wrapped) ?: run {
+                showFallbackEditPopupMenu(callback)
+                null
+            }
         }
 
         override fun startActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? {
-            return super.startActionMode(wrapActionModeCallback(callback), type)
+            val wrapped = wrapActionModeCallback(callback)
+            return super.startActionMode(wrapped, type) ?: run {
+                showFallbackEditPopupMenu(callback)
+                null
+            }
         }
     }
 
@@ -771,7 +845,7 @@ object FloatingMiniApps {
     @SuppressLint("SetJavaScriptEnabled")
     internal fun configureMetaAiWebViewSettings(webView: WebView) {
         webView.setBackgroundColor(Color.WHITE)
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webView.setLayerType(View.LAYER_TYPE_NONE, null)
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -982,7 +1056,7 @@ object FloatingMiniApps {
         desktopMode: Boolean
     ) {
         webView.setBackgroundColor(Color.WHITE)
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webView.setLayerType(View.LAYER_TYPE_NONE, null)
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -2954,7 +3028,7 @@ object FloatingMiniApps {
                     }
                 }
                 setBackgroundColor(Color.WHITE)
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setLayerType(View.LAYER_TYPE_NONE, null)
                 if (isWhatsApp) {
                     configureWhatsAppWebViewSettings(this, desktopMode = isDesktopMode)
                     if (reusedWhatsApp == null) {
@@ -3845,6 +3919,13 @@ object FloatingMiniApps {
                 desc.label?.toString()?.contains("image", ignoreCase = true) == true)
     }
 
+    internal fun hasClipboardTextQuick(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: return false
+        return desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+    }
+
     internal fun readClipboardImageBase64(context: Context): String? {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
@@ -4057,8 +4138,8 @@ object FloatingMiniApps {
                         var chip = document.createElement('button');
                         chip.id = '__smartDotPasteChip';
                         chip.type = 'button';
-                        chip.textContent = 'Paste';
-                        chip.style.cssText = 'position:fixed;z-index:2147483647;padding:6px 14px;border-radius:16px;border:1px solid #38BDF8;background:#0F172A;color:#FFFFFF;font-size:13px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.45);top:' + Math.max(8, (rect.top || 48) - 42) + 'px;left:' + Math.max(12, Math.min(window.innerWidth - 96, (rect.left || 24))) + 'px;';
+                        chip.textContent = 'Paste Image';
+                        chip.style.cssText = 'position:fixed;z-index:2147483647;padding:6px 14px;border-radius:16px;border:1px solid #38BDF8;background:#0F172A;color:#FFFFFF;font-size:13px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.45);top:' + Math.max(8, (rect.top || 48) - 42) + 'px;left:' + Math.max(12, Math.min(window.innerWidth - 118, (rect.left || 24))) + 'px;';
                         chip.addEventListener('click', function(ev) {
                             ev.preventDefault();
                             ev.stopPropagation();
@@ -4105,7 +4186,10 @@ object FloatingMiniApps {
     ): WebView {
         return configureBrowserWebViewInstance(
             context = context,
-            webView = KeepAliveWebView(context, enableClipboardImageActionMode = true),
+            webView = KeepAliveWebView(
+                ContextThemeWrapper(context, android.R.style.Theme_DeviceDefault_Light),
+                enableClipboardImageActionMode = true
+            ),
             managedWindow = managedWindow,
             etUrl = etUrl,
             desktopMode = desktopMode,
@@ -4134,7 +4218,7 @@ object FloatingMiniApps {
     ): WebView {
         return webView.apply {
             setBackgroundColor(Color.WHITE)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_NONE, null)
             if (isMetaAiMode && !desktopMode) {
                 configureMetaAiWebViewSettings(this)
             } else {
@@ -4144,7 +4228,7 @@ object FloatingMiniApps {
                 if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                     v.isFocusable = true
                     v.isFocusableInTouchMode = true
-                    v.requestFocus()
+                    if (!v.hasFocus()) v.requestFocus()
                 }
                 false
             }
@@ -7586,10 +7670,13 @@ object FloatingMiniApps {
             var pendingPrompt = preloadPromptText
             var isDesktopMode = false
             var isIncognitoMode = isBrowserIncognitoEnabled(context)
-            val webView = KeepAliveWebView(context, enableClipboardImageActionMode = true).apply {
+            val webView = KeepAliveWebView(
+                ContextThemeWrapper(context, android.R.style.Theme_DeviceDefault_Light),
+                enableClipboardImageActionMode = true
+            ).apply {
                 tag = "fw_ai_webview_$aiModeId"
                 setBackgroundColor(Color.WHITE)
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setLayerType(View.LAYER_TYPE_NONE, null)
                 configureWebViewCommon(context, this, desktopMode = false)
                 applyIncognitoWebSettings(context, this, isIncognitoMode)
                 addJavascriptInterface(ClipboardImageBridge(context), "SmartDotClipboardBridge")

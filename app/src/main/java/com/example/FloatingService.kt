@@ -253,6 +253,7 @@ class FloatingService : Service() {
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     shakeDetector?.suppressFor(3000L)
+                    FloatingAppUsageWindow.preloadInBackground(this@FloatingService, serviceScope)
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     reRegisterShakeSensor()
@@ -329,6 +330,7 @@ class FloatingService : Service() {
         syncShakeTorchListener()
         FloatingGalleryMusicHelper.preloadAllMediaAsync(this, serviceScope)
         FloatingMediaFilesHelper.preloadFoldersAsync(this, serviceScope)
+        FloatingAppUsageWindow.preloadInBackground(this, serviceScope)
         runCatching { ScreenOcrHelper.prewarm(this) }
         runCatching { SmartDotTtsWarmup.prewarm(this) }
         Handler(Looper.getMainLooper()).post {
