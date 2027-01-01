@@ -133,126 +133,137 @@
         android:textStyle="bold"
         android:visibility="gone" />
 
-    <!-- Unified 5x2 Icon-Only Toolbar + Direct AI Question Box for Text Selection -->
+    <!-- Unified 5x2 Icon-Only Toolbar + Direct AI Question Box Pill + Standalone External Close X -->
     <LinearLayout
         android:id="@+id/inline_word_action_bar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
+        android:background="@android:color/transparent"
         android:elevation="10dp"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
-        android:paddingStart="8dp"
-        android:paddingTop="6dp"
-        android:paddingEnd="8dp"
-        android:paddingBottom="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         android:visibility="gone">
 
         <LinearLayout
-            android:id="@+id/inline_word_row1"
+            android:id="@+id/inline_word_toolbar_pill"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:gravity="center"
-            android:orientation="horizontal" />
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingStart="6dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="6dp">
 
-        <LinearLayout
-            android:id="@+id/inline_word_row2"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:gravity="center"
-            android:orientation="horizontal" />
+            <LinearLayout
+                android:id="@+id/inline_word_row1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:orientation="horizontal" />
 
-        <LinearLayout
-            android:id="@+id/inline_word_browser_ai_row"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:gravity="center_vertical"
-            android:minWidth="300dp"
-            android:orientation="horizontal"
-            android:paddingStart="8dp"
-            android:paddingTop="2dp"
-            android:paddingEnd="4dp"
-            android:paddingBottom="2dp">
+            <LinearLayout
+                android:id="@+id/inline_word_row2"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center"
+                android:orientation="horizontal" />
 
-            <EditText
-                android:id="@+id/et_word_browser_ai_question"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_marginEnd="4dp"
-                android:layout_weight="3"
-                android:background="@null"
-                android:hint="Ask..."
-                android:imeOptions="actionSend"
-                android:inputType="textCapSentences"
-                android:maxLines="1"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#94A3B8"
-                android:textSize="12.5sp" />
+            <LinearLayout
+                android:id="@+id/inline_word_browser_ai_row"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:gravity="center_vertical"
+                android:minWidth="276dp"
+                android:orientation="horizontal"
+                android:paddingStart="2dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="2dp"
+                android:paddingBottom="2dp">
 
-            <ImageButton
-                android:id="@+id/btn_word_browser_preset_3"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_3_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_preset_question" />
+                <EditText
+                    android:id="@+id/et_word_browser_ai_question"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="Ask.."
+                    android:imeOptions="actionSend"
+                    android:inputType="textCapSentences"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:singleLine="true"
+                    android:textColor="#F8FAFC"
+                    android:textColorHint="#94A3B8"
+                    android:textSize="12.5sp" />
 
-            <ImageButton
-                android:id="@+id/btn_word_browser_preset_1"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_1_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_tab_translate" />
+                <ImageButton
+                    android:id="@+id/btn_word_browser_preset_3"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_3_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_preset_question" />
 
-            <ImageButton
-                android:id="@+id/btn_word_browser_preset_2"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_2_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_preset_meaning" />
+                <ImageButton
+                    android:id="@+id/btn_word_browser_preset_1"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_1_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_tab_translate" />
 
-            <ImageButton
-                android:id="@+id/btn_word_browser_ai_send"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Ask directly in Floating Google AI"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@android:drawable/ic_menu_send" />
+                <ImageButton
+                    android:id="@+id/btn_word_browser_preset_2"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_2_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_preset_meaning" />
 
-            <ImageButton
-                android:id="@+id/btn_word_browser_ai_clear"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Close overlay"
-                android:padding="5dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_app_close" />
+                <ImageButton
+                    android:id="@+id/btn_word_browser_ai_send"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Ask directly in Floating Google AI"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@android:drawable/ic_menu_send" />
+            </LinearLayout>
         </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btn_word_browser_ai_clear"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_gravity="bottom"
+            android:layout_marginStart="4dp"
+            android:layout_marginBottom="7dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Close overlay"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_overlay_close_bold" />
     </LinearLayout>
 
     <!-- Compact Inline Popup Bubble for Highlighted Word / Cutout OCR Translation -->
@@ -298,126 +309,137 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Unified 5x2 Icon-Only Toolbar + Direct AI Question Box + Close for Circle-to-Search Cutout Box -->
+    <!-- Unified 5x2 Icon-Only Toolbar + Direct AI Question Box Pill + Standalone External Close X -->
     <LinearLayout
         android:id="@+id/inline_cutout_action_bar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
+        android:background="@android:color/transparent"
         android:elevation="11dp"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
-        android:paddingStart="8dp"
-        android:paddingTop="6dp"
-        android:paddingEnd="8dp"
-        android:paddingBottom="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         android:visibility="gone">
 
         <LinearLayout
-            android:id="@+id/inline_cutout_row1"
+            android:id="@+id/inline_cutout_toolbar_pill"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:gravity="center"
-            android:orientation="horizontal" />
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingStart="6dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="6dp">
 
-        <LinearLayout
-            android:id="@+id/inline_cutout_row2"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:gravity="center"
-            android:orientation="horizontal" />
+            <LinearLayout
+                android:id="@+id/inline_cutout_row1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:orientation="horizontal" />
 
-        <LinearLayout
-            android:id="@+id/inline_cutout_browser_ai_row"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:gravity="center_vertical"
-            android:minWidth="300dp"
-            android:orientation="horizontal"
-            android:paddingStart="8dp"
-            android:paddingTop="2dp"
-            android:paddingEnd="4dp"
-            android:paddingBottom="2dp">
+            <LinearLayout
+                android:id="@+id/inline_cutout_row2"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center"
+                android:orientation="horizontal" />
 
-            <EditText
-                android:id="@+id/et_cutout_browser_ai_question"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_marginEnd="4dp"
-                android:layout_weight="3"
-                android:background="@null"
-                android:hint="Ask..."
-                android:imeOptions="actionSend"
-                android:inputType="textCapSentences"
-                android:maxLines="1"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#94A3B8"
-                android:textSize="12.5sp" />
+            <LinearLayout
+                android:id="@+id/inline_cutout_browser_ai_row"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:gravity="center_vertical"
+                android:minWidth="276dp"
+                android:orientation="horizontal"
+                android:paddingStart="2dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="2dp"
+                android:paddingBottom="2dp">
 
-            <ImageButton
-                android:id="@+id/btn_cutout_browser_preset_3"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_3_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_preset_question" />
+                <EditText
+                    android:id="@+id/et_cutout_browser_ai_question"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="Ask.."
+                    android:imeOptions="actionSend"
+                    android:inputType="textCapSentences"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:singleLine="true"
+                    android:textColor="#F8FAFC"
+                    android:textColorHint="#94A3B8"
+                    android:textSize="12.5sp" />
 
-            <ImageButton
-                android:id="@+id/btn_cutout_browser_preset_1"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_1_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_tab_translate" />
+                <ImageButton
+                    android:id="@+id/btn_cutout_browser_preset_3"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_3_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_preset_question" />
 
-            <ImageButton
-                android:id="@+id/btn_cutout_browser_preset_2"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/quick_preset_2_desc"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_preset_meaning" />
+                <ImageButton
+                    android:id="@+id/btn_cutout_browser_preset_1"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_1_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_tab_translate" />
 
-            <ImageButton
-                android:id="@+id/btn_cutout_browser_ai_send"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:layout_marginEnd="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Ask directly in Floating Google AI"
-                android:padding="4dp"
-                android:scaleType="centerInside"
-                android:src="@android:drawable/ic_menu_send" />
+                <ImageButton
+                    android:id="@+id/btn_cutout_browser_preset_2"
+                    android:layout_width="28dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/quick_preset_2_desc"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_preset_meaning" />
 
-            <ImageButton
-                android:id="@+id/btn_cutout_browser_ai_clear"
-                android:layout_width="28dp"
-                android:layout_height="30dp"
-                android:layout_marginStart="0dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Close overlay"
-                android:padding="5dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_app_close" />
+                <ImageButton
+                    android:id="@+id/btn_cutout_browser_ai_send"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="0dp"
+                    android:layout_marginEnd="0dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Ask directly in Floating Google AI"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@android:drawable/ic_menu_send" />
+            </LinearLayout>
         </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btn_cutout_browser_ai_clear"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_gravity="bottom"
+            android:layout_marginStart="4dp"
+            android:layout_marginBottom="7dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Close overlay"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_overlay_close_bold" />
     </LinearLayout>
 
 </com.example.InlineOverlayRootLayout>

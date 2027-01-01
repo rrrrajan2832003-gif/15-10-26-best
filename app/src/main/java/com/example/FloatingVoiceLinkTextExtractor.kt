@@ -43,20 +43,22 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 /**
  * Floating Transcript Tool ("Voice / Link / Video to Text"):
- * - Real YouTube/Social Link Transcript: extracts full spoken captions via ytInitialPlayerResponse
- *   -> captionTracks -> baseUrl (json3/XML) and YouTube InnerTube player API fallback, falling back
- *   to full post/reel caption text if subtitles are unavailable.
- * - 3–5+ Minute Continuous Silent Mic Dictation: auto-restarts SpeechRecognizer seamlessly across
- *   onResults / onError, appends every recognized phrase without erasing previous text, and mutes
- *   notification/system beep strictly during recognizer start (restoring immediately).
- * - Video File Transcription: Play-compliant video picker with inline MediaPlayer playback + live
- *   continuous silent speech capture directly into the editable transcript box, plus 1-tap Copy.
+ * - Real Spoken Link Transcript: extracts YouTube video ID and fetches genuine spoken captions
+ *   via (1) InnerTube ANDROID / TVHTML5_SIMPLY_EMBEDDED / IOS player captionTracks,
+ *   (2) watch-page ytInitialPlayerResponse captionTracks (with \u0026 / &amp; unescaping),
+ *   (3) direct https://www.youtube.com/api/timedtext track list & language probes (JSON3 + XML).
+ *   Never substitutes just a video title/channel as a fake transcript.
+ * - Live 3–5+ Minute Continuous Silent Mic Dictation: streams EXTRA_PARTIAL_RESULTS live into
+ *   the transcript box, commits every finalized or timed-out partial phrase into committedTranscript
+ *   immediately before restarting SpeechRecognizer cleanly in a loop, and mutes beep streams
+ *   strictly during recognizer start (only when not already muted by user).
+ * - Local Video File Transcription: Play-compliant video picker + inline MediaPlayer playback
+ *   paired with continuous silent speech capture and one-tap Copy.
  */
 object FloatingVoiceLinkTextExtractor {
 
@@ -100,12 +102,17 @@ object FloatingVoiceLinkTextExtractor {
             var isSessionActive = false
             var listeningStartMs = 0L
             var speechLang = "hi-IN"
-            var isBeepMuted = false
+            var mutedNotifByUs = false
+            var mutedSysByUs = false
             var savedNotifVol = -1
             var savedSysVol = -1
             var restartRunnable: Runnable? = null
             var unmuteFallbackRunnable: Runnable? = null
             var timerRunnable: Runnable? = null
+
+            // Cumulative transcript state so auto-restart never clears prior text
+            var committedTranscript = ""
+            var activePartialPhrase = ""
 
             var selectedVideoUri: Uri? = null
             var videoPlayer: MediaPlayer? = null
@@ -177,7 +184,7 @@ object FloatingVoiceLinkTextExtractor {
             val btnMic = makeChipButton(context, "🎤 Start Mic", Color.parseColor("#1E293B"), Color.WHITE).apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(36f), 1.15f).apply { marginEnd = dp(5f) }
             }
-            val btnLang = makeChipButton(context, "HI ↔ EN", Color.parseColor("#1E293B"), accentColor).apply {
+            val btnLang = makeChipButton(context, "HI ▾", Color.parseColor("#1E293B"), accentColor).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36f)).apply { marginEnd = dp(5f) }
             }
             val btnPickVideo = makeChipButton(context, "🎬 Pick Video", Color.parseColor("#1E293B"), Color.WHITE).apply {
@@ -219,7 +226,7 @@ object FloatingVoiceLinkTextExtractor {
 
             // Editable transcript text box
             val etOutput = EditText(themedCtx).apply {
-                hint = "Full spoken transcript appears here (editable)..."
+                hint = "Full spoken transcript appears here live (editable)..."
                 setTextColor(Color.WHITE)
                 setHintTextColor(Color.parseColor("#64748B"))
                 textSize = 12.5f
@@ -270,59 +277,94 @@ object FloatingVoiceLinkTextExtractor {
             bottomRow.addView(btnCopy)
             bottomRow.addView(btnClear)
 
+            fun joinTranscript(base: String, extra: String, asParagraph: Boolean = false): String {
+                val clean = extra.trim()
+                if (clean.isEmpty()) return base
+                if (base.isBlank()) return clean
+                val sep = when {
+                    asParagraph -> "\n\n"
+                    base.endsWith("\n") || base.endsWith(" ") -> ""
+                    else -> " "
+                }
+                return base + sep + clean
+            }
+
+            fun renderTranscriptBox() {
+                val combined = joinTranscript(committedTranscript, activePartialPhrase, asParagraph = false)
+                etOutput.setText(combined)
+                etOutput.setSelection(combined.length)
+                outputScroll.post { outputScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+
+            fun commitPhrase(text: String, asParagraph: Boolean = false) {
+                val clean = text.trim()
+                if (clean.isEmpty()) return
+                committedTranscript = joinTranscript(committedTranscript, clean, asParagraph)
+                activePartialPhrase = ""
+                renderTranscriptBox()
+            }
+
             fun restoreBeepStreams() {
                 unmuteFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
                 unmuteFallbackRunnable = null
-                if (!isBeepMuted) return
-                isBeepMuted = false
+                if (!mutedNotifByUs && !mutedSysByUs) return
                 runCatching {
                     audioManager?.let { am ->
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
-                            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+                            if (mutedNotifByUs) {
+                                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                            }
+                            if (mutedSysByUs) {
+                                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+                            }
                         } else {
-                            if (savedNotifVol >= 0) am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, savedNotifVol, 0)
-                            if (savedSysVol >= 0) am.setStreamVolume(AudioManager.STREAM_SYSTEM, savedSysVol, 0)
+                            if (mutedNotifByUs && savedNotifVol >= 0) {
+                                am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, savedNotifVol, 0)
+                            }
+                            if (mutedSysByUs && savedSysVol >= 0) {
+                                am.setStreamVolume(AudioManager.STREAM_SYSTEM, savedSysVol, 0)
+                            }
                         }
                     }
                 }
+                mutedNotifByUs = false
+                mutedSysByUs = false
             }
 
             fun muteBeepStreamsTemporarily() {
-                if (isBeepMuted) return
-                isBeepMuted = true
                 runCatching {
                     audioManager?.let { am ->
-                        savedNotifVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-                        savedSysVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
-                            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+                            if (!mutedNotifByUs && !am.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
+                                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                                mutedNotifByUs = true
+                            }
+                            if (!mutedSysByUs && !am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+                                mutedSysByUs = true
+                            }
                         } else {
-                            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
-                            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
+                            if (!mutedNotifByUs) {
+                                savedNotifVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+                                if (savedNotifVol > 0) {
+                                    am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+                                    mutedNotifByUs = true
+                                }
+                            }
+                            if (!mutedSysByUs) {
+                                savedSysVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+                                if (savedSysVol > 0) {
+                                    am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
+                                    mutedSysByUs = true
+                                }
+                            }
                         }
                     }
                 }
+                unmuteFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
                 val fallback = Runnable { restoreBeepStreams() }
                 unmuteFallbackRunnable = fallback
                 mainHandler.postDelayed(fallback, 750L)
-            }
-
-            fun appendPhrase(text: String, asParagraph: Boolean = false) {
-                val clean = text.trim()
-                if (clean.isEmpty()) return
-                val existing = etOutput.text?.toString().orEmpty()
-                val separator = when {
-                    existing.isBlank() -> ""
-                    asParagraph -> "\n\n"
-                    existing.endsWith("\n") || existing.endsWith(" ") -> ""
-                    else -> " "
-                }
-                val next = existing + separator + clean
-                etOutput.setText(next)
-                etOutput.setSelection(next.length)
-                outputScroll.post { outputScroll.fullScroll(View.FOCUS_DOWN) }
             }
 
             fun formatElapsed(ms: Long): String {
@@ -362,12 +404,23 @@ object FloatingVoiceLinkTextExtractor {
                 btnVideoPlayTranscribe.text = "▶ Transcribe"
             }
 
+            fun resetRecognizerInstance() {
+                runCatching {
+                    speechRecognizer?.destroy()
+                }
+                speechRecognizer = null
+            }
+
             fun stopListening() {
                 keepListening = false
                 isSessionActive = false
                 restartRunnable?.let { mainHandler.removeCallbacks(it) }
                 restartRunnable = null
                 stopTimer()
+                // Commit any live partial words before stopping so nothing is ever lost
+                if (activePartialPhrase.isNotBlank()) {
+                    commitPhrase(activePartialPhrase, asParagraph = false)
+                }
                 restoreBeepStreams()
                 runCatching { speechRecognizer?.stopListening() }
                 runCatching { speechRecognizer?.cancel() }
@@ -380,11 +433,12 @@ object FloatingVoiceLinkTextExtractor {
 
             lateinit var launchRecognizerSession: () -> Unit
 
-            fun scheduleSeamlessRestart(delayMs: Long = 120L) {
+            fun scheduleSeamlessRestart(delayMs: Long = 100L, recreate: Boolean = false) {
                 if (!keepListening) return
                 restartRunnable?.let { mainHandler.removeCallbacks(it) }
                 val r = Runnable {
                     if (keepListening) {
+                        if (recreate) resetRecognizerInstance()
                         launchRecognizerSession()
                     }
                 }
@@ -406,7 +460,6 @@ object FloatingVoiceLinkTextExtractor {
                             }
                             sr.setRecognitionListener(object : RecognitionListener {
                                 override fun onReadyForSpeech(params: Bundle?) {
-                                    // Restore notification/system beep volumes immediately after silent start
                                     mainHandler.postDelayed({ restoreBeepStreams() }, 180L)
                                 }
 
@@ -418,6 +471,10 @@ object FloatingVoiceLinkTextExtractor {
                                 override fun onError(error: Int) {
                                     isSessionActive = false
                                     restoreBeepStreams()
+                                    // Preserve any partial speech heard before the timeout/error!
+                                    if (activePartialPhrase.isNotBlank()) {
+                                        commitPhrase(activePartialPhrase, asParagraph = false)
+                                    }
                                     if (!keepListening) return
                                     when (error) {
                                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
@@ -426,18 +483,15 @@ object FloatingVoiceLinkTextExtractor {
                                         }
                                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                                             runCatching { speechRecognizer?.cancel() }
-                                            scheduleSeamlessRestart(260L)
+                                            scheduleSeamlessRestart(delayMs = 280L, recreate = true)
                                         }
-                                        SpeechRecognizer.ERROR_CLIENT -> {
-                                            runCatching {
-                                                speechRecognizer?.destroy()
-                                                speechRecognizer = null
-                                            }
-                                            scheduleSeamlessRestart(300L)
+                                        SpeechRecognizer.ERROR_CLIENT,
+                                        SpeechRecognizer.ERROR_AUDIO -> {
+                                            scheduleSeamlessRestart(delayMs = 300L, recreate = true)
                                         }
                                         else -> {
-                                            // Keep looping silently on NO_MATCH / SPEECH_TIMEOUT / AUDIO / NETWORK glitches
-                                            scheduleSeamlessRestart(140L)
+                                            // Keep looping seamlessly on NO_MATCH / SPEECH_TIMEOUT / NETWORK
+                                            scheduleSeamlessRestart(delayMs = 120L, recreate = false)
                                         }
                                     }
                                 }
@@ -449,11 +503,16 @@ object FloatingVoiceLinkTextExtractor {
                                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                         ?.firstOrNull()
                                         ?.trim()
-                                    if (!best.isNullOrEmpty()) {
-                                        appendPhrase(best, asParagraph = false)
+                                    val phraseToCommit = when {
+                                        !best.isNullOrEmpty() -> best
+                                        activePartialPhrase.isNotBlank() -> activePartialPhrase
+                                        else -> ""
+                                    }
+                                    if (phraseToCommit.isNotEmpty()) {
+                                        commitPhrase(phraseToCommit, asParagraph = false)
                                     }
                                     if (keepListening) {
-                                        scheduleSeamlessRestart(110L)
+                                        scheduleSeamlessRestart(delayMs = 90L, recreate = false)
                                     }
                                 }
 
@@ -462,9 +521,12 @@ object FloatingVoiceLinkTextExtractor {
                                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                         ?.firstOrNull()
                                         ?.trim()
-                                    if (!partial.isNullOrBlank() && keepListening) {
+                                        .orEmpty()
+                                    if (partial.isNotEmpty() && keepListening) {
+                                        activePartialPhrase = partial
+                                        renderTranscriptBox()
                                         val elapsed = formatElapsed(System.currentTimeMillis() - listeningStartMs)
-                                        tvStatus.text = "[$elapsed] $partial"
+                                        tvStatus.text = "Listening ($elapsed) • live"
                                     }
                                 }
 
@@ -477,9 +539,9 @@ object FloatingVoiceLinkTextExtractor {
                                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, speechLang)
                                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
-                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
-                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 5000L)
+                                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
+                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
                             }
                             muteBeepStreamsTemporarily()
                             sr.startListening(intent)
@@ -487,11 +549,7 @@ object FloatingVoiceLinkTextExtractor {
                             isSessionActive = false
                             restoreBeepStreams()
                             if (keepListening) {
-                                runCatching {
-                                    speechRecognizer?.destroy()
-                                    speechRecognizer = null
-                                }
-                                scheduleSeamlessRestart(350L)
+                                scheduleSeamlessRestart(delayMs = 350L, recreate = true)
                             }
                         }
                     }
@@ -517,6 +575,9 @@ object FloatingVoiceLinkTextExtractor {
                     tvStatus.text = "Speech recognizer unavailable on this device"
                     return
                 }
+                // Sync with any manual edits currently inside the box before appending new dictation
+                committedTranscript = etOutput.text?.toString().orEmpty()
+                activePartialPhrase = ""
                 keepListening = true
                 listeningStartMs = System.currentTimeMillis()
                 btnMic.text = "⏹ Stop Mic"
@@ -534,28 +595,38 @@ object FloatingVoiceLinkTextExtractor {
                     tvStatus.text = "Enter a valid YouTube / Instagram / Facebook URL"
                     return
                 }
-                tvStatus.text = "Fetching full video transcript..."
+                tvStatus.text = "Fetching spoken captions track..."
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
-                        extractFullTranscriptOrCaption(url, preferredLang = speechLang.substringBefore("-"))
+                        extractRealSpokenTranscript(url, preferredLang = speechLang.substringBefore("-"))
                     }
                     if (result.transcript.isNotBlank()) {
-                        appendPhrase(result.transcript, asParagraph = true)
+                        committedTranscript = etOutput.text?.toString().orEmpty()
+                        commitPhrase(result.transcript, asParagraph = true)
                         tvStatus.text = result.statusMessage
                     } else {
-                        tvStatus.text = result.statusMessage.ifBlank { "Could not extract transcript" }
+                        tvStatus.text = result.statusMessage.ifBlank { "No spoken captions available for this link" }
                     }
                 }
             }
 
             btnLang.setOnClickListener {
-                speechLang = if (speechLang == "hi-IN") "en-US" else "hi-IN"
-                btnLang.text = if (speechLang == "hi-IN") "HI ▾" else "EN ▾"
+                speechLang = when (speechLang) {
+                    "hi-IN" -> "en-IN"
+                    "en-IN" -> "en-US"
+                    else -> "hi-IN"
+                }
+                btnLang.text = when (speechLang) {
+                    "hi-IN" -> "HI ▾"
+                    "en-IN" -> "EN-IN ▾"
+                    else -> "EN ▾"
+                }
                 if (keepListening) {
                     tvStatus.text = "Switched mic language to $speechLang"
+                    if (activePartialPhrase.isNotBlank()) commitPhrase(activePartialPhrase)
                     isSessionActive = false
                     runCatching { speechRecognizer?.cancel() }
-                    scheduleSeamlessRestart(150L)
+                    scheduleSeamlessRestart(delayMs = 150L, recreate = true)
                 } else {
                     tvStatus.text = "Language set to $speechLang"
                 }
@@ -571,7 +642,6 @@ object FloatingVoiceLinkTextExtractor {
                 }
             }
 
-            // Explicit user-triggered paste ONLY when tapping button
             btnPasteExtract.setOnClickListener {
                 val typed = etUrl.text?.toString()?.trim().orEmpty()
                 if (typed.startsWith("http", ignoreCase = true)) {
@@ -615,6 +685,7 @@ object FloatingVoiceLinkTextExtractor {
                 runCatching {
                     val mp = MediaPlayer().apply {
                         setDataSource(context, uri)
+                        @Suppress("DEPRECATION")
                         setAudioStreamType(AudioManager.STREAM_MUSIC)
                         setOnPreparedListener { player ->
                             isPlayingVideoForTranscribe = true
@@ -677,6 +748,8 @@ object FloatingVoiceLinkTextExtractor {
             }
 
             btnClear.setOnClickListener {
+                committedTranscript = ""
+                activePartialPhrase = ""
                 etOutput.setText("")
                 etUrl.setText("")
                 tvStatus.text = "Cleared"
@@ -692,8 +765,7 @@ object FloatingVoiceLinkTextExtractor {
             val cleanup: () -> Unit = {
                 stopVideoPlayback()
                 stopListening()
-                runCatching { speechRecognizer?.destroy() }
-                speechRecognizer = null
+                resetRecognizerInstance()
                 restoreBeepStreams()
             }
             root to cleanup
@@ -731,75 +803,66 @@ object FloatingVoiceLinkTextExtractor {
         }
     }
 
-    private fun extractFullTranscriptOrCaption(url: String, preferredLang: String): TranscriptResult {
+    private fun extractRealSpokenTranscript(url: String, preferredLang: String): TranscriptResult {
         val ytId = extractYouTubeVideoId(url)
         if (ytId != null) {
-            // 1. Try YouTube InnerTube player API first (cleanest structured captionTracks)
+            // 1. InnerTube player API across multiple YouTube client profiles (handles Shorts, videos, auto-captions)
             val innerTubeTranscript = fetchYouTubeTranscriptViaInnerTube(ytId, preferredLang)
             if (innerTubeTranscript.isNotBlank()) {
-                return TranscriptResult(
-                    transcript = innerTubeTranscript,
-                    statusMessage = "YouTube spoken transcript extracted (${innerTubeTranscript.split(Regex("\\s+")).size} words)"
-                )
+                val words = innerTubeTranscript.split(Regex("\\s+")).size
+                return TranscriptResult(innerTubeTranscript, "Spoken transcript extracted ($words words)")
             }
 
-            // 2. Fallback: Fetch watch page HTML and parse full ytInitialPlayerResponse JSON
+            // 2. Direct YouTube timedtext track list + language probes
+            val timedTextTranscript = fetchYouTubeTimedTextDirect(ytId, preferredLang)
+            if (timedTextTranscript.isNotBlank()) {
+                val words = timedTextTranscript.split(Regex("\\s+")).size
+                return TranscriptResult(timedTextTranscript, "Spoken captions extracted ($words words)")
+            }
+
+            // 3. Watch page HTML -> ytInitialPlayerResponse -> captionTracks -> baseUrl (XML / JSON3)
             val watchUrl = "https://www.youtube.com/watch?v=$ytId&hl=en"
             val html = fetchPageHtml(watchUrl, useDesktopUa = true)
             if (html.isNotBlank()) {
                 val htmlTranscript = extractYouTubeTranscriptFromPlayerResponse(html, preferredLang)
                 if (htmlTranscript.isNotBlank()) {
-                    return TranscriptResult(
-                        transcript = htmlTranscript,
-                        statusMessage = "YouTube spoken transcript extracted (${htmlTranscript.split(Regex("\\s+")).size} words)"
-                    )
-                }
-                // Fallback to shortDescription from ytInitialPlayerResponse
-                val shortDesc = extractShortDescriptionFromPlayerResponse(html)
-                if (shortDesc.isNotBlank()) {
-                    return TranscriptResult(
-                        transcript = shortDesc,
-                        statusMessage = "No subtitles available — extracted video description"
-                    )
+                    val words = htmlTranscript.split(Regex("\\s+")).size
+                    return TranscriptResult(htmlTranscript, "Spoken transcript extracted ($words words)")
                 }
             }
 
-            // 3. Final YouTube fallback: oEmbed title + author
-            val oembed = fetchYouTubeOEmbed(url)
-            if (oembed.isNotBlank()) {
-                return TranscriptResult(oembed, "No captions found on this video")
-            }
+            return TranscriptResult(
+                transcript = "",
+                statusMessage = "No spoken captions track available on this YouTube video (try Pick Video or Mic)"
+            )
         }
 
-        // Social links (Instagram, Facebook, etc.): extract full caption/description text
+        // Social video / reel pages (Instagram, Facebook): look specifically for subtitle/caption track URLs or spoken captions first
         val html = fetchPageHtml(url, useDesktopUa = false)
         if (html.isNotBlank()) {
-            val ogDesc = extractMetaContent(html, "og:description")
-                ?: extractMetaContent(html, "twitter:description")
-                ?: extractMetaContent(html, "description")
-            val ogTitle = extractMetaContent(html, "og:title")
-                ?: extractHtmlTitle(html)
-
-            val parts = ArrayList<String>()
-            if (!ogDesc.isNullOrBlank()) {
-                parts.add(decodeHtmlEntities(ogDesc).trim())
-            } else if (!ogTitle.isNullOrBlank()) {
-                parts.add(decodeHtmlEntities(ogTitle).trim())
+            val vttUrl = extractEmbeddedSubtitleUrl(html)
+            if (!vttUrl.isNullOrBlank()) {
+                val subBody = fetchRawText(vttUrl, DESKTOP_UA)
+                val parsed = parseVttOrXmlOrJsonTranscript(subBody)
+                if (parsed.isNotBlank()) {
+                    val words = parsed.split(Regex("\\s+")).size
+                    return TranscriptResult(parsed, "Spoken reel subtitles extracted ($words words)")
+                }
             }
-            val joined = parts.joinToString("\n\n").trim()
-            if (joined.isNotBlank()) {
-                return TranscriptResult(joined, "Extracted post/reel caption text")
-            }
+            return TranscriptResult(
+                transcript = "",
+                statusMessage = "No public subtitle track on this reel — use 'Pick Video' or Mic to transcribe speech"
+            )
         }
 
-        return TranscriptResult("", "No subtitles or readable caption found at URL")
+        return TranscriptResult("", "Could not fetch caption track from URL")
     }
 
-    private fun fetchPageHtml(url: String, useDesktopUa: Boolean): String {
+    private fun fetchRawText(url: String, userAgent: String): String {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", if (useDesktopUa) DESKTOP_UA else CHROME_UA)
+                .header("User-Agent", userAgent)
                 .header("Accept-Language", "hi,en-US;q=0.9,en;q=0.8")
                 .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+410")
                 .get()
@@ -810,57 +873,102 @@ object FloatingVoiceLinkTextExtractor {
         }.getOrDefault("")
     }
 
-    private fun fetchYouTubeOEmbed(url: String): String {
-        return runCatching {
-            val oembedUrl = "https://www.youtube.com/oembed?url=${URLEncoder.encode(url, "UTF-8")}&format=json"
-            httpClient.newCall(Request.Builder().url(oembedUrl).header("User-Agent", CHROME_UA).build()).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val json = JSONObject(resp.body?.string().orEmpty())
-                    val title = json.optString("title").trim()
-                    val author = json.optString("author_name").trim()
-                    buildString {
-                        if (title.isNotEmpty()) append(title)
-                        if (author.isNotEmpty()) {
-                            if (isNotEmpty()) append("\n")
-                            append("Channel: ").append(author)
-                        }
-                    }
-                } else ""
-            }
-        }.getOrDefault("")
+    private fun fetchPageHtml(url: String, useDesktopUa: Boolean): String {
+        return fetchRawText(url, if (useDesktopUa) DESKTOP_UA else CHROME_UA)
     }
 
     private fun fetchYouTubeTranscriptViaInnerTube(videoId: String, preferredLang: String): String {
-        return runCatching {
-            val bodyJson = JSONObject().apply {
-                put("videoId", videoId)
-                put("context", JSONObject().apply {
-                    put("client", JSONObject().apply {
-                        put("clientName", "ANDROID")
-                        put("clientVersion", "19.09.37")
-                        put("androidSdkVersion", 34)
-                        put("hl", preferredLang.ifBlank { "en" })
-                        put("gl", "IN")
+        data class ClientProfile(val name: String, val version: String, val ua: String, val sdk: Int?)
+        val profiles = listOf(
+            ClientProfile("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", 34),
+            ClientProfile("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)", null),
+            ClientProfile("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", DESKTOP_UA, null)
+        )
+        for (p in profiles) {
+            val transcript = runCatching {
+                val clientObj = JSONObject().apply {
+                    put("clientName", p.name)
+                    put("clientVersion", p.version)
+                    put("hl", preferredLang.ifBlank { "en" })
+                    put("gl", "IN")
+                    if (p.sdk != null) put("androidSdkVersion", p.sdk)
+                }
+                val bodyJson = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("context", JSONObject().apply {
+                        put("client", clientObj)
                     })
-                })
+                }
+                val req = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header("User-Agent", p.ua)
+                    .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+                val responseJson = httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+                if (responseJson.isBlank()) return@runCatching ""
+                val tracks = JSONObject(responseJson)
+                    .optJSONObject("captions")
+                    ?.optJSONObject("playerCaptionsTracklistRenderer")
+                    ?.optJSONArray("captionTracks")
+                    ?: return@runCatching ""
+                fetchTranscriptFromCaptionTracks(tracks, preferredLang)
+            }.getOrDefault("")
+            if (transcript.isNotBlank()) return transcript
+        }
+        return ""
+    }
+
+    private fun fetchYouTubeTimedTextDirect(videoId: String, preferredLang: String): String {
+        // 1. Discover tracks via type=list
+        val listXml = fetchRawText("https://www.youtube.com/api/timedtext?type=list&v=$videoId", DESKTOP_UA)
+        if (listXml.contains("<track")) {
+            val trackMatcher = Pattern.compile("<track[^>]*>", Pattern.CASE_INSENSITIVE).matcher(listXml)
+            var bestLang = ""
+            var bestKind = ""
+            var bestName = ""
+            var bestScore = -1
+            while (trackMatcher.find()) {
+                val tag = trackMatcher.group(0).orEmpty()
+                val lang = extractXmlAttr(tag, "lang_code") ?: continue
+                val kind = extractXmlAttr(tag, "kind").orEmpty()
+                val name = extractXmlAttr(tag, "name").orEmpty()
+                var score = 0
+                if (lang.lowercase().startsWith(preferredLang.lowercase())) score += 50
+                else if (lang.lowercase().startsWith("hi")) score += 35
+                else if (lang.lowercase().startsWith("en")) score += 30
+                if (kind != "asr") score += 10
+                if (score > bestScore) {
+                    bestScore = score
+                    bestLang = lang
+                    bestKind = kind
+                    bestName = name
+                }
             }
-            val req = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 14) gzip")
-                .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
-                .build()
-            val responseJson = httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            if (bestLang.isNotEmpty()) {
+                val sbUrl = StringBuilder("https://www.youtube.com/api/timedtext?v=$videoId&lang=$bestLang")
+                if (bestKind.isNotEmpty()) sbUrl.append("&kind=").append(bestKind)
+                if (bestName.isNotEmpty()) sbUrl.append("&name=").append(java.net.URLEncoder.encode(bestName, "UTF-8"))
+                val fetched = fetchCaptionUrlBody(sbUrl.toString())
+                if (fetched.isNotBlank()) return fetched
             }
-            if (responseJson.isBlank()) return ""
-            val rootObj = JSONObject(responseJson)
-            val tracks = rootObj
-                .optJSONObject("captions")
-                ?.optJSONObject("playerCaptionsTracklistRenderer")
-                ?.optJSONArray("captionTracks")
-                ?: return ""
-            fetchTranscriptFromCaptionTracks(tracks, preferredLang)
-        }.getOrDefault("")
+        }
+
+        // 2. Direct language probes (human + auto-generated asr)
+        val candidates = linkedSetOf(
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$preferredLang",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$preferredLang&kind=asr",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=hi",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=hi&kind=asr",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=en",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=en&kind=asr"
+        )
+        for (url in candidates) {
+            val fetched = fetchCaptionUrlBody(url)
+            if (fetched.isNotBlank()) return fetched
+        }
+        return ""
     }
 
     private fun extractYouTubeTranscriptFromPlayerResponse(html: String, preferredLang: String): String {
@@ -868,26 +976,12 @@ object FloatingVoiceLinkTextExtractor {
             ?: extractBalancedJsonAfterMarker(html, "var ytInitialPlayerResponse = ")
             ?: return ""
         return runCatching {
-            val rootObj = JSONObject(jsonStr)
-            val tracks = rootObj
+            val tracks = JSONObject(jsonStr)
                 .optJSONObject("captions")
                 ?.optJSONObject("playerCaptionsTracklistRenderer")
                 ?.optJSONArray("captionTracks")
                 ?: return ""
             fetchTranscriptFromCaptionTracks(tracks, preferredLang)
-        }.getOrDefault("")
-    }
-
-    private fun extractShortDescriptionFromPlayerResponse(html: String): String {
-        val jsonStr = extractBalancedJsonAfterMarker(html, "ytInitialPlayerResponse = ")
-            ?: extractBalancedJsonAfterMarker(html, "var ytInitialPlayerResponse = ")
-            ?: return ""
-        return runCatching {
-            JSONObject(jsonStr)
-                .optJSONObject("videoDetails")
-                ?.optString("shortDescription")
-                ?.trim()
-                .orEmpty()
         }.getOrDefault("")
     }
 
@@ -897,42 +991,58 @@ object FloatingVoiceLinkTextExtractor {
         var bestScore = -1
         for (i in 0 until tracks.length()) {
             val track = tracks.optJSONObject(i) ?: continue
-            val baseUrl = track.optString("baseUrl").trim()
-            if (baseUrl.isEmpty()) continue
+            val rawUrl = track.optString("baseUrl").trim()
+            if (rawUrl.isEmpty()) continue
+            val baseUrl = unescapeJsonUrl(rawUrl)
             val langCode = track.optString("languageCode").lowercase()
             val kind = track.optString("kind").lowercase()
             var score = 0
             if (langCode.startsWith(preferredLang.lowercase())) score += 50
-            else if (langCode.startsWith("hi")) score += 30
-            else if (langCode.startsWith("en")) score += 25
-            if (kind != "asr") score += 10 // Prefer human-authored captions over auto-generated when both exist
+            else if (langCode.startsWith("hi")) score += 35
+            else if (langCode.startsWith("en")) score += 30
+            if (kind != "asr") score += 10
             if (score > bestScore) {
                 bestScore = score
                 chosenBaseUrl = baseUrl
             }
         }
         val baseUrl = chosenBaseUrl ?: return ""
+        return fetchCaptionUrlBody(baseUrl)
+    }
 
-        // 1. Try json3 format first for cleanest text extraction
+    private fun fetchCaptionUrlBody(baseUrl: String): String {
         val json3Url = if (baseUrl.contains("fmt=")) baseUrl.replace(Regex("fmt=[^&]+"), "fmt=json3")
         else "$baseUrl&fmt=json3"
-        val json3Body = runCatching {
-            httpClient.newCall(Request.Builder().url(json3Url).header("User-Agent", DESKTOP_UA).build()).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
-            }
-        }.getOrDefault("")
+        val json3Body = fetchRawText(json3Url, DESKTOP_UA)
         if (json3Body.trimStart().startsWith("{")) {
-            val parsedJson3 = parseJson3Transcript(json3Body)
-            if (parsedJson3.isNotBlank()) return parsedJson3
+            val parsed = parseJson3Transcript(json3Body)
+            if (parsed.isNotBlank()) return parsed
         }
+        val xmlBody = fetchRawText(baseUrl, DESKTOP_UA)
+        return parseVttOrXmlOrJsonTranscript(xmlBody)
+    }
 
-        // 2. Fallback: raw XML (<text> and <p>/<s> srv3 formats)
-        val xmlBody = runCatching {
-            httpClient.newCall(Request.Builder().url(baseUrl).header("User-Agent", DESKTOP_UA).build()).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
-            }
-        }.getOrDefault("")
-        return parseXmlTranscript(xmlBody)
+    private fun parseVttOrXmlOrJsonTranscript(body: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("{")) return parseJson3Transcript(trimmed)
+        if (trimmed.startsWith("WEBVTT", ignoreCase = true)) {
+            return trimmed.lines()
+                .map { it.trim() }
+                .filter { line ->
+                    line.isNotEmpty() &&
+                        !line.equals("WEBVTT", true) &&
+                        !line.contains("-->") &&
+                        !line.matches(Regex("^\\d+$")) &&
+                        !line.startsWith("Kind:", true) &&
+                        !line.startsWith("Language:", true)
+                }
+                .map { it.replace(Regex("<[^>]+>"), "").trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(" ")
+        }
+        return parseXmlTranscript(trimmed)
     }
 
     private fun parseJson3Transcript(jsonStr: String): String {
@@ -990,6 +1100,23 @@ object FloatingVoiceLinkTextExtractor {
         return sb.toString().trim()
     }
 
+    private fun extractEmbeddedSubtitleUrl(html: String): String? {
+        val m = Pattern.compile("\"(https?:[^\"\\\\]*(?:\\.vtt|timedtext)[^\"\\\\]*)\"", Pattern.CASE_INSENSITIVE).matcher(html)
+        return if (m.find()) unescapeJsonUrl(m.group(1).orEmpty()) else null
+    }
+
+    private fun unescapeJsonUrl(raw: String): String {
+        return raw
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+    }
+
+    private fun extractXmlAttr(tag: String, attr: String): String? {
+        val m = Pattern.compile("$attr=\"([^\"]*)\"", Pattern.CASE_INSENSITIVE).matcher(tag)
+        return if (m.find()) m.group(1) else null
+    }
+
     private fun extractBalancedJsonAfterMarker(html: String, marker: String): String? {
         val markerIdx = html.indexOf(marker)
         if (markerIdx < 0) return null
@@ -1037,27 +1164,6 @@ object FloatingVoiceLinkTextExtractor {
             if (m.find()) return m.group(1)
         }
         return null
-    }
-
-    private fun extractMetaContent(html: String, propertyName: String): String? {
-        val escaped = Pattern.quote(propertyName)
-        val p1 = Pattern.compile(
-            "<meta[^>]+(?:property|name)=[\"']$escaped[\"'][^>]+content=[\"']([^\"']+)[\"']",
-            Pattern.CASE_INSENSITIVE
-        )
-        val m1 = p1.matcher(html)
-        if (m1.find()) return m1.group(1)
-        val p2 = Pattern.compile(
-            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']$escaped[\"']",
-            Pattern.CASE_INSENSITIVE
-        )
-        val m2 = p2.matcher(html)
-        return if (m2.find()) m2.group(1) else null
-    }
-
-    private fun extractHtmlTitle(html: String): String? {
-        val m = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE or Pattern.DOTALL).matcher(html)
-        return if (m.find()) m.group(1)?.trim() else null
     }
 
     private fun decodeHtmlEntities(raw: String): String {

@@ -37,6 +37,7 @@ class PaymentNotificationListenerService : NotificationListenerService() {
 
         private val PAYMENT_PACKAGES = mapOf(
             "com.naviapp" to "Navi",
+            "com.navi.app" to "Navi",
             "com.google.android.apps.nbu.paisa.user" to "GPay",
             "com.whatsapp" to "WhatsApp Pay",
             "com.whatsapp.w4b" to "WhatsApp Pay",
@@ -45,12 +46,19 @@ class PaymentNotificationListenerService : NotificationListenerService() {
             "in.org.npci.upiapp" to "BHIM",
             "com.amazon.mShop.android.shopping" to "Amazon Pay",
             "in.amazon.mShop.android.shopping" to "Amazon Pay",
-            "com.dreamplug.androidapp" to "CRED"
+            "com.dreamplug.androidapp" to "CRED",
+            "com.sbi.lotusintouch" to "SBI",
+            "com.hdfcbank.payzapp" to "HDFC",
+            "com.csam.icici.bank.imobile" to "ICICI",
+            "com.axis.mobile" to "Axis",
+            "com.msf.kbank.mobile" to "Kotak",
+            "com.indianbank.indsmart" to "Indian Bank",
+            "com.indusind.indie" to "IndusInd"
         )
 
         private val BANK_KEYWORDS = listOf(
             "bank", "sbi", "hdfc", "icici", "axis", "kotak", "pnb", "bob", "canara",
-            "union", "indusind", "yesbank", "idfc", "federal", "upi", "pay", "wallet", "navi"
+            "union", "indusind", "yesbank", "idfc", "federal", "upi", "pay", "wallet", "navi", "indian"
         )
 
         fun isNotificationAccessEnabled(context: Context): Boolean {
@@ -196,11 +204,16 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         }.trim()
         if (body.isBlank()) return
 
-        // Always inspect known payment/bank apps; for generic apps only parse if explicit currency+debit/credit keywords exist
         val bodyLower = body.lowercase(Locale.ROOT)
-        if (!isPotentialBankApp &&
-            !(bodyLower.contains("₹") || bodyLower.contains("inr") || bodyLower.contains("rs."))
-        ) {
+        val hasPaymentCue = bodyLower.contains("₹") || bodyLower.contains("inr") ||
+            bodyLower.contains("rs.") || bodyLower.contains("rs ") ||
+            bodyLower.contains("upi") || bodyLower.contains("debited") ||
+            bodyLower.contains("credited") || bodyLower.contains("paid") ||
+            bodyLower.contains("payment")
+        if (!isPotentialBankApp && !hasPaymentCue) {
+            return
+        }
+        if (knownSource == "WhatsApp Pay" && !hasPaymentCue) {
             return
         }
 
@@ -211,7 +224,8 @@ class PaymentNotificationListenerService : NotificationListenerService() {
             dateMs = posted.postTime
         ) ?: return
 
-        val withSource = if (knownSource != null && parsed.sourceTag == "Bank UPI") {
+        val explicitApps = setOf("Navi", "GPay", "WhatsApp Pay", "PhonePe", "Paytm", "BHIM", "Amazon Pay")
+        val withSource = if (knownSource != null && parsed.sourceTag !in explicitApps) {
             parsed.copy(sourceTag = knownSource, origin = "NOTIFICATION")
         } else {
             parsed.copy(origin = "NOTIFICATION")

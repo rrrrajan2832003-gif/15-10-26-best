@@ -4120,42 +4120,6 @@ object FloatingMiniApps {
                     }
                 } catch (_) {}
             }, true);
-            document.addEventListener('contextmenu', function(e) {
-                try {
-                    var el = e.target;
-                    var isEditable = el && (
-                        el.tagName === 'TEXTAREA' ||
-                        el.tagName === 'INPUT' ||
-                        el.isContentEditable ||
-                        (el.closest && el.closest('textarea, input, [contenteditable="true"]'))
-                    );
-                    if (!isEditable) return;
-                    if (!window.SmartDotClipboardBridge || !window.SmartDotClipboardBridge.hasClipboardImage()) return;
-                    window.__smartDotHidePasteChip();
-                    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 48, left: 24 };
-                    setTimeout(function() {
-                        if (document.getElementById('__smartDotPasteChip')) return;
-                        var chip = document.createElement('button');
-                        chip.id = '__smartDotPasteChip';
-                        chip.type = 'button';
-                        chip.textContent = 'Paste Image';
-                        chip.style.cssText = 'position:fixed;z-index:2147483647;padding:6px 14px;border-radius:16px;border:1px solid #38BDF8;background:#0F172A;color:#FFFFFF;font-size:13px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.45);top:' + Math.max(8, (rect.top || 48) - 42) + 'px;left:' + Math.max(12, Math.min(window.innerWidth - 118, (rect.left || 24))) + 'px;';
-                        chip.addEventListener('click', function(ev) {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            window.__smartDotHidePasteChip();
-                            var now2 = Date.now();
-                            if (window.__smartDotLastPasteTs && (now2 - window.__smartDotLastPasteTs) < 600) return;
-                            var b64 = window.SmartDotClipboardBridge.getClipboardImageBase64();
-                            if (b64 && b64.length > 0) {
-                                window.__smartDotLastPasteTs = now2;
-                                injectImageFileSingle(base64ToPngFile(b64), el);
-                            }
-                        }, true);
-                        (document.body || document.documentElement).appendChild(chip);
-                    }, 50);
-                } catch (_) {}
-            }, true);
             document.addEventListener('pointerdown', function(e) {
                 var chip = document.getElementById('__smartDotPasteChip');
                 if (chip && e.target !== chip) window.__smartDotHidePasteChip();
@@ -4299,6 +4263,7 @@ object FloatingMiniApps {
                         runCatching { CookieManager.getInstance().flush() }
                     }
                     view?.evaluateJavascript(CLIPBOARD_PASTE_LISTENER_JS, null)
+                    view?.evaluateJavascript(FloatingWindowManager.WEBVIEW_SELECTION_LONG_PRESS_JS, null)
                     if (isAdBlockEnabled() && view != null && url?.contains("youtube.com", ignoreCase = true) == true) {
                         view.evaluateJavascript(YOUTUBE_AD_SKIP_JS, null)
                     }
@@ -7687,6 +7652,7 @@ object FloatingMiniApps {
                             runCatching { CookieManager.getInstance().flush() }
                         }
                         view?.evaluateJavascript(CLIPBOARD_PASTE_LISTENER_JS, null)
+                        view?.evaluateJavascript(FloatingWindowManager.WEBVIEW_SELECTION_LONG_PRESS_JS, null)
                         if (view == null) return
 
                         val imgB64 = pendingImageB64

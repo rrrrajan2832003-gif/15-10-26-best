@@ -83,7 +83,9 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
         } else {
             false
         }
-        if (dblHandled && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        if (dblHandled) {
+            disarmAll()
+            sendCancelToChildren(ev)
             return true
         }
 
@@ -285,7 +287,7 @@ class BottomEdgeSwipeLinearLayout @JvmOverloads constructor(
                 }
             }
         }
-        if (view is EditText || view is android.webkit.WebView) return true
+        if (view is EditText) return true
         val tagStr = view.tag as? String ?: return false
         return tagStr.startsWith("fw_btn_")
     }

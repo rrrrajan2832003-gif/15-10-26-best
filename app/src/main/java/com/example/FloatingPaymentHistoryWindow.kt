@@ -19,15 +19,16 @@ import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -42,23 +43,24 @@ import kotlin.math.abs
 
 /**
  * 100% Real Floating Payment History Tracker (Zero Fake/Dummy Data):
- * - Full Telephony.Sms.Inbox scan (no 600-row cap) + real-time NotificationListenerService hook
- *   covering Navi, GPay, WhatsApp Pay, PhonePe, Paytm, BHIM, and all Bank/UPI alerts.
- * - Optional GPS/Geocoder place tagging for live payment alerts (graceful ACCESS_FINE_LOCATION request).
- * - Fast Date filters: Today, Yesterday, Last 7 Days, Last 28 Days, Last 90 Days, Custom Date Picker.
- * - Runs all IO & filtering off the main thread with debounced search for smooth first-tap response.
+ * - Scans ALL Telephony.Sms.Inbox messages matching Indian Bank / UPI debit-credit alerts
+ *   (debited, credited, paid, received, UPI, Rs, INR, ₹, A/c) without dropping bank sender IDs.
+ * - Selects BOTH 'All' date tab and 'All' source tab by default so every transaction shows immediately.
+ * - Merges live NotificationListenerService alerts from Navi, GPay, WhatsApp Pay, PhonePe, Paytm,
+ *   BHIM, and bank apps so filter tabs show complete real transaction histories.
+ * - Renders inside a recycled RecyclerView for lag-free scrolling with no row truncation.
  */
 object FloatingPaymentHistoryWindow {
 
     enum class TxType { CREDIT, DEBIT }
 
     private enum class DateRangeFilter(val label: String) {
+        ALL_TIME("All"),
         TODAY("Today"),
         YESTERDAY("Yesterday"),
         LAST_7("7 Days"),
         LAST_28("28 Days"),
         LAST_90("90 Days"),
-        ALL_TIME("All"),
         CUSTOM("Custom Date")
     }
 
@@ -75,23 +77,27 @@ object FloatingPaymentHistoryWindow {
         val origin: String = "SMS"
     )
 
-    private val AMOUNT_PATTERN = Pattern.compile(
-        "(?:rs\\.?|inr|₹)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)",
+    private val AMOUNT_PATTERNS = listOf(
+        Pattern.compile("(?:rs\\.?|inr|₹)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr|₹)\\b", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("(?:amt|amount|debited(?:\\s+by|\\s+for)?|credited(?:\\s+by|\\s+with)?|paid|received|sent)\\s*[:\\-]?\\s*(?:rs\\.?|inr|₹)?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE)
+    )
+    private val DEBIT_REGEX = Pattern.compile(
+        "\\b(debited|debit|dr\\.?|spent|paid|sent|withdrawn|purchase|deducted|transferred|autopay|payment)\\b",
         Pattern.CASE_INSENSITIVE
     )
-    private val DEBIT_KEYWORDS = listOf(
-        "debited", "debit", "spent", "paid to", "sent rs", "sent inr", "sent ₹",
-        "withdrawn", "purchase", "payment of", "deducted", "transferred to", "autopay",
-        "you paid", "paid ₹", "paid rs", "paid inr"
+    private val CREDIT_REGEX = Pattern.compile(
+        "\\b(credited|credit|cr\\.?|received|recd|recvd|deposited|refund|cashback|salary|reversed)\\b",
+        Pattern.CASE_INSENSITIVE
     )
-    private val CREDIT_KEYWORDS = listOf(
-        "credited", "credit", "received", "deposited", "refund", "cashback",
-        "paid you", "sent you", "salary", "reversed", "received ₹", "received rs", "received inr"
+    private val CURRENCY_OR_TX_REGEX = Pattern.compile(
+        "(?:rs\\.?|inr|₹|\\bupi\\b|\\ba/c\\b|\\bacct\\b|\\baccount\\b|\\bimps\\b|\\bneft\\b|\\brtgs\\b)",
+        Pattern.CASE_INSENSITIVE
     )
     private val MERCHANT_PATTERNS = listOf(
-        Pattern.compile("(?:to|at|towards|for|merchant)\\s+([A-Za-z0-9 &._-]{2,28})(?:\\s+on|\\s+ref|\\s+upi|\\s+via|\\.|,|$)", Pattern.CASE_INSENSITIVE),
-        Pattern.compile("(?:from|by)\\s+([A-Za-z0-9 &._-]{2,28})(?:\\s+on|\\s+ref|\\s+upi|\\s+via|\\.|,|$)", Pattern.CASE_INSENSITIVE),
-        Pattern.compile("vpa\\s+([a-zA-Z0-9._-]+@[a-zA-Z]+)", Pattern.CASE_INSENSITIVE)
+        Pattern.compile("(?:to|at|towards|for|merchant|info:)\\s+([A-Za-z0-9 &._@/-]{2,30})(?:\\s+on|\\s+ref|\\s+upi|\\s+via|\\s+avl|\\.|,|$)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("(?:from|by)\\s+([A-Za-z0-9 &._@/-]{2,30})(?:\\s+on|\\s+ref|\\s+upi|\\s+via|\\s+avl|\\.|,|$)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("([a-zA-Z0-9._-]+@[a-zA-Z]{2,})", Pattern.CASE_INSENSITIVE)
     )
 
     fun open(
@@ -121,7 +127,7 @@ object FloatingPaymentHistoryWindow {
 
             var allTxs = emptyList<PaymentTx>()
             var activeSourceFilter = "ALL"
-            var activeDateFilter = DateRangeFilter.LAST_28
+            var activeDateFilter = DateRangeFilter.ALL_TIME
             var customDayStartMs = 0L
             var customDayEndMs = 0L
             var searchDebounce: Runnable? = null
@@ -132,7 +138,6 @@ object FloatingPaymentHistoryWindow {
                 setPadding(dp(10f), dp(8f), dp(10f), dp(18f))
             }
 
-            // Credit / Debit Summary Card + Refresh
             val summaryRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -185,7 +190,6 @@ object FloatingPaymentHistoryWindow {
             summaryRow.addView(debitBox)
             summaryRow.addView(btnRefresh)
 
-            // Search box
             val etSearch = EditText(themedCtx).apply {
                 hint = "Search Navi, GPay, WhatsApp, bank, place..."
                 setTextColor(Color.WHITE)
@@ -212,7 +216,6 @@ object FloatingPaymentHistoryWindow {
                 }
             }
 
-            // Date Filter Chips Row
             val dateScroll = HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(
@@ -223,7 +226,6 @@ object FloatingPaymentHistoryWindow {
             val dateRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
             dateScroll.addView(dateRow)
 
-            // Source/Type Filter Chips Row
             val filterScroll = HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(
@@ -234,7 +236,6 @@ object FloatingPaymentHistoryWindow {
             val filterRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
             filterScroll.addView(filterRow)
 
-            // Status / Permissions strip (compact, clickable first tap)
             val permBannerRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -245,21 +246,33 @@ object FloatingPaymentHistoryWindow {
                 ).apply { bottomMargin = dp(5f) }
             }
 
-            val listContainer = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-            val listScroll = ScrollView(context).apply {
-                isFillViewport = true
+            val tvEmpty = TextView(context).apply {
+                text = "Scanning all SMS & live payment alerts..."
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                gravity = Gravity.CENTER
+                setPadding(dp(12f), dp(22f), dp(12f), dp(22f))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     0,
                     1f
                 )
-                addView(listContainer)
+            }
+
+            val adapter = PaymentTxAdapter(dateFmt, timeFmt, rupeeFmt, d)
+            val recyclerView = RecyclerView(context).apply {
+                layoutManager = LinearLayoutManager(context)
+                this.adapter = adapter
+                itemAnimator = null
+                setHasFixedSize(false)
+                clipToPadding = false
+                setPadding(0, 0, 0, dp(8f))
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
             }
 
             val dateChipViews = LinkedHashMap<DateRangeFilter, TextView>()
@@ -303,12 +316,12 @@ object FloatingPaymentHistoryWindow {
                 cal.set(Calendar.MILLISECOND, 0)
                 val todayStart = cal.timeInMillis
                 return when (activeDateFilter) {
+                    DateRangeFilter.ALL_TIME -> 0L to Long.MAX_VALUE
                     DateRangeFilter.TODAY -> todayStart to nowMs
                     DateRangeFilter.YESTERDAY -> (todayStart - 86_400_000L) to (todayStart - 1L)
                     DateRangeFilter.LAST_7 -> (todayStart - 6L * 86_400_000L) to nowMs
                     DateRangeFilter.LAST_28 -> (todayStart - 27L * 86_400_000L) to nowMs
                     DateRangeFilter.LAST_90 -> (todayStart - 89L * 86_400_000L) to nowMs
-                    DateRangeFilter.ALL_TIME -> 0L to Long.MAX_VALUE
                     DateRangeFilter.CUSTOM -> {
                         if (customDayStartMs > 0L) customDayStartMs to customDayEndMs
                         else 0L to Long.MAX_VALUE
@@ -319,115 +332,18 @@ object FloatingPaymentHistoryWindow {
             fun renderFilteredRows(filtered: List<PaymentTx>, totalCredit: Double, totalDebit: Double) {
                 tvCreditTotal.text = "₹${rupeeFmt.format(totalCredit)}"
                 tvDebitTotal.text = "₹${rupeeFmt.format(totalDebit)}"
-                listContainer.removeAllViews()
-
                 if (filtered.isEmpty()) {
-                    listContainer.addView(TextView(context).apply {
-                        text = if (allTxs.isEmpty()) {
-                            "No real transactions found yet.\nGrant SMS & Notification access above to capture Navi, GPay, WhatsApp & Bank payments."
-                        } else {
-                            "No transactions in this filter/date range."
-                        }
-                        textSize = 11.5f
-                        setTextColor(Color.parseColor("#94A3B8"))
-                        gravity = Gravity.CENTER
-                        setPadding(dp(12f), dp(22f), dp(12f), dp(22f))
-                    })
-                    return
-                }
-
-                // Cap rendered views to 250 newest matching entries for silky-smooth scrolling
-                val displaySlice = if (filtered.size > 250) filtered.subList(0, 250) else filtered
-                displaySlice.forEach { tx ->
-                    val isCredit = tx.type == TxType.CREDIT
-                    val badgeColor = when (tx.sourceTag) {
-                        "Navi" -> "#8B5CF6"
-                        "GPay" -> "#3B82F6"
-                        "WhatsApp Pay" -> "#22C55E"
-                        "PhonePe" -> "#A855F7"
-                        "Paytm" -> "#06B6D4"
-                        "BHIM" -> "#F59E0B"
-                        "Amazon Pay" -> "#F97316"
-                        else -> "#475569"
+                    recyclerView.visibility = View.GONE
+                    tvEmpty.visibility = View.VISIBLE
+                    tvEmpty.text = if (allTxs.isEmpty()) {
+                        "No real transactions found yet.\nGrant SMS & Live Alerts above to capture all Bank, Navi, GPay & WhatsApp payments."
+                    } else {
+                        "No transactions in this filter/date range."
                     }
-                    val row = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(8f).toFloat()
-                            setColor(Color.parseColor("#1E293B"))
-                        }
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(4f) }
-                    }
-                    val left = LinearLayout(context).apply {
-                        orientation = LinearLayout.VERTICAL
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginEnd = dp(8f)
-                        }
-                    }
-                    val titleRow = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    titleRow.addView(TextView(context).apply {
-                        text = tx.sourceTag
-                        textSize = 9f
-                        setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                        setTextColor(Color.WHITE)
-                        setPadding(dp(5f), dp(1f), dp(5f), dp(1f))
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(4f).toFloat()
-                            setColor(Color.parseColor(badgeColor))
-                        }
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { marginEnd = dp(6f) }
-                    })
-                    titleRow.addView(TextView(context).apply {
-                        text = tx.merchant
-                        textSize = 11.5f
-                        setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                        setTextColor(Color.WHITE)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    val date = Date(tx.timestampMs)
-                    val placeSuffix = if (!tx.locationLabel.isNullOrBlank()) " • 📍 ${tx.locationLabel}" else ""
-                    val tvMeta = TextView(context).apply {
-                        text = "${dateFmt.format(date)} • ${timeFmt.format(date)}$placeSuffix"
-                        textSize = 9.5f
-                        setTextColor(Color.parseColor("#94A3B8"))
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    }
-                    left.addView(titleRow)
-                    left.addView(tvMeta)
-
-                    val tvAmount = TextView(context).apply {
-                        text = (if (isCredit) "+" else "-") + "₹${rupeeFmt.format(tx.amount)}"
-                        textSize = 12.5f
-                        setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                        setTextColor(Color.parseColor(if (isCredit) "#34D399" else "#F87171"))
-                    }
-
-                    row.addView(left)
-                    row.addView(tvAmount)
-                    listContainer.addView(row)
-                }
-
-                if (filtered.size > 250) {
-                    listContainer.addView(TextView(context).apply {
-                        text = "Showing newest 250 of ${filtered.size} transactions. Use search or date filters to narrow."
-                        textSize = 10f
-                        setTextColor(Color.parseColor("#64748B"))
-                        gravity = Gravity.CENTER
-                        setPadding(dp(8f), dp(8f), dp(8f), dp(12f))
-                    })
+                } else {
+                    tvEmpty.visibility = View.GONE
+                    recyclerView.visibility = View.VISIBLE
+                    adapter.submitList(filtered)
                 }
             }
 
@@ -439,16 +355,21 @@ object FloatingPaymentHistoryWindow {
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
                         val filtered = snapshot.filter { tx ->
-                            val matchesDate = tx.timestampMs in startMs..endMs
-                            if (!matchesDate) return@filter false
+                            if (tx.timestampMs !in startMs..endMs) return@filter false
                             val matchesSource = when (sourceSnap) {
                                 "CREDIT" -> tx.type == TxType.CREDIT
                                 "DEBIT" -> tx.type == TxType.DEBIT
-                                "NAVI" -> tx.sourceTag.equals("Navi", true)
-                                "GPAY" -> tx.sourceTag.equals("GPay", true)
-                                "WHATSAPP" -> tx.sourceTag.equals("WhatsApp Pay", true)
-                                "PHONEPE" -> tx.sourceTag.equals("PhonePe", true)
-                                "PAYTM" -> tx.sourceTag.equals("Paytm", true)
+                                "NAVI" -> tx.sourceTag.equals("Navi", true) ||
+                                    tx.snippet.contains("navi", ignoreCase = true)
+                                "GPAY" -> tx.sourceTag.equals("GPay", true) ||
+                                    tx.snippet.contains("gpay", ignoreCase = true) ||
+                                    tx.snippet.contains("google pay", ignoreCase = true)
+                                "WHATSAPP" -> tx.sourceTag.equals("WhatsApp Pay", true) ||
+                                    tx.snippet.contains("whatsapp", ignoreCase = true)
+                                "PHONEPE" -> tx.sourceTag.equals("PhonePe", true) ||
+                                    tx.snippet.contains("phonepe", ignoreCase = true)
+                                "PAYTM" -> tx.sourceTag.equals("Paytm", true) ||
+                                    tx.snippet.contains("paytm", ignoreCase = true)
                                 else -> true
                             }
                             if (!matchesSource) return@filter false
@@ -535,14 +456,9 @@ object FloatingPaymentHistoryWindow {
             }
 
             loadAllTransactions = {
-                listContainer.removeAllViews()
-                listContainer.addView(TextView(context).apply {
-                    text = "Scanning all SMS & live payment alerts..."
-                    textSize = 11.5f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    gravity = Gravity.CENTER
-                    setPadding(dp(12f), dp(22f), dp(12f), dp(22f))
-                })
+                recyclerView.visibility = View.GONE
+                tvEmpty.visibility = View.VISIBLE
+                tvEmpty.text = "Scanning all SMS & live payment alerts..."
                 scope.launch {
                     val combined = withContext(Dispatchers.IO) {
                         val hasSms = ContextCompat.checkSelfPermission(
@@ -668,13 +584,131 @@ object FloatingPaymentHistoryWindow {
             root.addView(dateScroll)
             root.addView(filterScroll)
             root.addView(permBannerRow)
-            root.addView(listScroll)
+            root.addView(tvEmpty)
+            root.addView(recyclerView)
             refreshPermissionBanner()
             loadAllTransactions()
             root to {
                 searchDebounce?.let { mainHandler.removeCallbacks(it) }
             }
         }
+    }
+
+    private class PaymentTxAdapter(
+        private val dateFmt: SimpleDateFormat,
+        private val timeFmt: SimpleDateFormat,
+        private val rupeeFmt: NumberFormat,
+        private val density: Float
+    ) : RecyclerView.Adapter<PaymentTxAdapter.TxHolder>() {
+
+        private var items: List<PaymentTx> = emptyList()
+
+        fun submitList(next: List<PaymentTx>) {
+            items = next
+            notifyDataSetChanged()
+        }
+
+        private fun dp(v: Float) = (v * density).toInt()
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TxHolder {
+            val ctx = parent.context
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8f).toFloat()
+                    setColor(Color.parseColor("#1E293B"))
+                }
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4f) }
+            }
+            val left = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8f)
+                }
+            }
+            val titleRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val tvBadge = TextView(ctx).apply {
+                textSize = 9f
+                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setPadding(dp(5f), dp(1f), dp(5f), dp(1f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6f) }
+            }
+            val tvMerchant = TextView(ctx).apply {
+                textSize = 11.5f
+                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            titleRow.addView(tvBadge)
+            titleRow.addView(tvMerchant)
+
+            val tvMeta = TextView(ctx).apply {
+                textSize = 9.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            left.addView(titleRow)
+            left.addView(tvMeta)
+
+            val tvAmount = TextView(ctx).apply {
+                textSize = 12.5f
+                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+            }
+
+            row.addView(left)
+            row.addView(tvAmount)
+            return TxHolder(row, tvBadge, tvMerchant, tvMeta, tvAmount)
+        }
+
+        override fun onBindViewHolder(holder: TxHolder, position: Int) {
+            val tx = items[position]
+            val isCredit = tx.type == TxType.CREDIT
+            val badgeColor = when (tx.sourceTag) {
+                "Navi" -> "#8B5CF6"
+                "GPay" -> "#3B82F6"
+                "WhatsApp Pay" -> "#22C55E"
+                "PhonePe" -> "#A855F7"
+                "Paytm" -> "#06B6D4"
+                "BHIM" -> "#F59E0B"
+                "Amazon Pay" -> "#F97316"
+                else -> "#475569"
+            }
+            holder.tvBadge.text = tx.sourceTag
+            holder.tvBadge.background = GradientDrawable().apply {
+                cornerRadius = dp(4f).toFloat()
+                setColor(Color.parseColor(badgeColor))
+            }
+            holder.tvMerchant.text = tx.merchant
+            val date = Date(tx.timestampMs)
+            val placeSuffix = if (!tx.locationLabel.isNullOrBlank()) " • 📍 ${tx.locationLabel}" else ""
+            holder.tvMeta.text = "${dateFmt.format(date)} • ${timeFmt.format(date)}$placeSuffix"
+            holder.tvAmount.text = (if (isCredit) "+" else "-") + "₹${rupeeFmt.format(tx.amount)}"
+            holder.tvAmount.setTextColor(Color.parseColor(if (isCredit) "#34D399" else "#F87171"))
+        }
+
+        class TxHolder(
+            view: View,
+            val tvBadge: TextView,
+            val tvMerchant: TextView,
+            val tvMeta: TextView,
+            val tvAmount: TextView
+        ) : RecyclerView.ViewHolder(view)
     }
 
     private fun mergeAndDedupeTransactions(
@@ -691,8 +725,12 @@ object FloatingPaymentHistoryWindow {
             }
             if (dupIdx < 0) {
                 merged.add(sms)
-            } else if (merged[dupIdx].locationLabel.isNullOrBlank() && !sms.locationLabel.isNullOrBlank()) {
-                merged[dupIdx] = merged[dupIdx].copy(locationLabel = sms.locationLabel)
+            } else {
+                val cur = merged[dupIdx]
+                merged[dupIdx] = cur.copy(
+                    locationLabel = cur.locationLabel ?: sms.locationLabel,
+                    snippet = if (cur.snippet.length >= sms.snippet.length) cur.snippet else sms.snippet
+                )
             }
         }
         return merged.sortedByDescending { it.timestampMs }
@@ -718,7 +756,6 @@ object FloatingPaymentHistoryWindow {
                 val addrIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
                 val bodyIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.BODY)
                 val dateIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.DATE)
-                // Full inbox scan (no small row limit)
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
                     val sender = cursor.getString(addrIdx).orEmpty()
@@ -735,34 +772,60 @@ object FloatingPaymentHistoryWindow {
     internal fun parseTransactionSms(id: Long, sender: String, body: String, dateMs: Long): PaymentTx? {
         if (body.isBlank()) return null
         val lower = body.lowercase(Locale.ROOT)
-        val isCredit = CREDIT_KEYWORDS.any { lower.contains(it) }
-        val isDebit = DEBIT_KEYWORDS.any { lower.contains(it) }
-        if (!isCredit && !isDebit) return null
-        if (lower.contains("otp") && !lower.contains("debited") && !lower.contains("credited")) return null
+        val hasTxKeyword = CURRENCY_OR_TX_REGEX.matcher(body).find()
+        val debitMatcher = DEBIT_REGEX.matcher(body)
+        val isDebit = debitMatcher.find()
+        val creditMatcher = CREDIT_REGEX.matcher(body)
+        val isCredit = creditMatcher.find()
 
-        val m = AMOUNT_PATTERN.matcher(body)
-        if (!m.find()) return null
-        val amount = m.group(1)?.replace(",", "")?.toDoubleOrNull() ?: return null
+        // Skip pure OTP/verification messages that aren't actual debit/credit alerts
+        if ((lower.contains("otp") || lower.contains("one time password") || lower.contains("verification code")) &&
+            !lower.contains("debited") && !lower.contains("credited") && !lower.contains("paid") && !lower.contains("received")
+        ) {
+            return null
+        }
+
+        if (!isDebit && !isCredit) return null
+        if (!hasTxKeyword && !lower.contains("debited") && !lower.contains("credited")) return null
+
+        var amount = 0.0
+        for (p in AMOUNT_PATTERNS) {
+            val m = p.matcher(body)
+            if (m.find()) {
+                val parsed = m.group(1)?.replace(",", "")?.toDoubleOrNull()
+                if (parsed != null && parsed > 0.0) {
+                    amount = parsed
+                    break
+                }
+            }
+        }
         if (amount <= 0.0) return null
 
         val type = when {
             isDebit && !isCredit -> TxType.DEBIT
             isCredit && !isDebit -> TxType.CREDIT
-            lower.indexOf("debited") in 0..lower.indexOf("credited") -> TxType.DEBIT
+            lower.indexOf("debited").let { it >= 0 && (lower.indexOf("credited") < 0 || it < lower.indexOf("credited")) } -> TxType.DEBIT
+            lower.indexOf("paid").let { it >= 0 && (lower.indexOf("received") < 0 || it < lower.indexOf("received")) } -> TxType.DEBIT
             else -> TxType.CREDIT
         }
 
         val combined = "$sender $body".lowercase(Locale.ROOT)
         val sourceTag = when {
-            combined.contains("navi") -> "Navi"
-            combined.contains("gpay") || combined.contains("google pay") || combined.contains("okaxis") ||
-                combined.contains("okhdfcbank") || combined.contains("okicici") || combined.contains("oksbi") -> "GPay"
-            combined.contains("whatsapp") || combined.contains("wa pay") -> "WhatsApp Pay"
-            combined.contains("phonepe") || combined.contains("ybl") -> "PhonePe"
-            combined.contains("paytm") -> "Paytm"
-            combined.contains("bhim") -> "BHIM"
-            combined.contains("amazon pay") || combined.contains("apl") -> "Amazon Pay"
-            else -> "Bank UPI"
+            combined.contains("navi") || combined.contains("@naviaxis") -> "Navi"
+            combined.contains("gpay") || combined.contains("google pay") || combined.contains("googlepay") ||
+                combined.contains("@okaxis") || combined.contains("@okhdfcbank") ||
+                combined.contains("@okicici") || combined.contains("@oksbi") -> "GPay"
+            combined.contains("whatsapp") || combined.contains("wa pay") ||
+                combined.contains("@waaxis") || combined.contains("@wahdfcbank") ||
+                combined.contains("@waicici") || combined.contains("@wasbi") -> "WhatsApp Pay"
+            combined.contains("phonepe") || combined.contains("@ybl") ||
+                combined.contains("@ibl") || combined.contains("@axl") -> "PhonePe"
+            combined.contains("paytm") || combined.contains("@ptsbi") ||
+                combined.contains("@pthdfc") || combined.contains("@ptaxis") || combined.contains("@ptyes") -> "Paytm"
+            combined.contains("bhim") || combined.contains("@upi") -> "BHIM"
+            combined.contains("amazon pay") || combined.contains("@apl") ||
+                combined.contains("@yapl") || combined.contains("@rapl") -> "Amazon Pay"
+            else -> resolveBankLabel(sender) ?: "Bank UPI"
         }
 
         var merchant = ""
@@ -770,7 +833,8 @@ object FloatingPaymentHistoryWindow {
             val mm = p.matcher(body)
             if (mm.find()) {
                 val cand = mm.group(1)?.trim().orEmpty()
-                if (cand.length >= 2 && !cand.lowercase(Locale.ROOT).startsWith("your")) {
+                val cl = cand.lowercase(Locale.ROOT)
+                if (cand.length >= 2 && !cl.startsWith("your") && !cl.startsWith("a/c") && !cl.startsWith("rs")) {
                     merchant = cand
                     break
                 }
@@ -791,5 +855,27 @@ object FloatingPaymentHistoryWindow {
             snippet = body.replace('\n', ' ').trim(),
             origin = "SMS"
         )
+    }
+
+    private fun resolveBankLabel(sender: String): String? {
+        val s = sender.uppercase(Locale.ROOT)
+        return when {
+            s.contains("INDBNK") || s.contains("INDIAN") -> "Indian Bank"
+            s.contains("SBI") -> "SBI"
+            s.contains("HDFC") -> "HDFC"
+            s.contains("ICICI") -> "ICICI"
+            s.contains("AXIS") -> "Axis"
+            s.contains("KOTAK") -> "Kotak"
+            s.contains("PNB") -> "PNB"
+            s.contains("BOB") || s.contains("BARODA") -> "BoB"
+            s.contains("CANBNK") || s.contains("CANARA") -> "Canara"
+            s.contains("UNION") || s.contains("UBOI") -> "Union Bank"
+            s.contains("IDFC") -> "IDFC"
+            s.contains("INDUS") -> "IndusInd"
+            s.contains("YES") -> "Yes Bank"
+            s.contains("FED") -> "Federal"
+            s.contains("IPPB") -> "IPPB"
+            else -> null
+        }
     }
 }

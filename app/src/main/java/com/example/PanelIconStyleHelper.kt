@@ -1020,26 +1020,32 @@ object PanelIconStyleHelper {
         statusPill.setTextColor(primaryTextColor)
         langDropdown.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 14f, useCustomAccent = useCustomAccent)
 
-        wordActionBar.tag = "word_toolbar_panel_$style"
-        wordActionBar.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 18f, useCustomAccent = useCustomAccent)
-        applyPanelOuterGlow(wordActionBar, style, accentColor, density, useCustomAccent = useCustomAccent)
+        val wordToolbarPill = wordActionBar.findViewById<LinearLayout>(R.id.inline_word_toolbar_pill) ?: wordActionBar
+        if (wordToolbarPill !== wordActionBar) {
+            wordActionBar.background = null
+        }
+        wordToolbarPill.tag = "word_toolbar_panel_$style"
+        wordToolbarPill.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 18f, useCustomAccent = useCustomAccent)
+        applyPanelOuterGlow(wordToolbarPill, style, accentColor, density, useCustomAccent = useCustomAccent)
 
         wordTranslateBubble.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 16f, useCustomAccent = useCustomAccent)
         tvWordTranslated.setTextColor(primaryTextColor)
 
-        cutoutBar.tag = "cutout_toolbar_panel_$style"
-        cutoutBar.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 18f, useCustomAccent = useCustomAccent)
-        applyPanelOuterGlow(cutoutBar, style, accentColor, density, useCustomAccent = useCustomAccent)
+        val cutoutToolbarPill = cutoutBar.findViewById<LinearLayout>(R.id.inline_cutout_toolbar_pill) ?: cutoutBar
+        if (cutoutToolbarPill !== cutoutBar) {
+            cutoutBar.background = null
+        }
+        cutoutToolbarPill.tag = "cutout_toolbar_panel_$style"
+        cutoutToolbarPill.background = buildPanelBackground(style, accentColor, density, cornerRadiusDp = 18f, useCustomAccent = useCustomAccent)
+        applyPanelOuterGlow(cutoutToolbarPill, style, accentColor, density, useCustomAccent = useCustomAccent)
 
         val inputBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 18f * density
+            cornerRadius = 8f * density
             if (isLight) {
-                setColor(Color.parseColor("#F1F5F9"))
-                setStroke((1.2f * density).toInt().coerceAtLeast(1), Color.parseColor("#94A3B8"))
+                setColor(Color.parseColor("#E2E8F0"))
             } else {
-                setColor(Color.argb(235, 30, 41, 59))
-                setStroke((1.2f * density).toInt().coerceAtLeast(1), accentColor)
+                setColor(Color.parseColor("#1E293B"))
             }
         }
         etWordBrowserAiQuestion.background = inputBg

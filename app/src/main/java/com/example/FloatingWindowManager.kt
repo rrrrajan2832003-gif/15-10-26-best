@@ -1,6 +1,8 @@
 package com.example
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -8,6 +10,8 @@ import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
@@ -20,16 +24,20 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
 import java.util.WeakHashMap
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -92,6 +100,11 @@ class FloatingWindowManager(
         internal var menuHeaderContainer: LinearLayout? = null,
         internal var menuBackdrop: View? = null,
         internal var titleAccessoryContainer: LinearLayout? = null,
+        internal var bodyOverlay: FrameLayout? = null,
+        internal var selectionToolbarView: View? = null,
+        internal var lastTouchOverlayX: Float = 0f,
+        internal var lastTouchOverlayY: Float = 0f,
+        internal var lastToolbarShownMs: Long = 0L,
         internal var lastAppliedX: Int = layoutParams.x,
         internal var lastAppliedY: Int = layoutParams.y,
         internal var lastAppliedWidth: Int = layoutParams.width,
@@ -101,12 +114,20 @@ class FloatingWindowManager(
     ) {
         private val density = rootView.resources.displayMetrics.density.coerceAtLeast(1f)
 
+        fun dismissSelectionToolbar() {
+            val pill = selectionToolbarView ?: return
+            selectionToolbarView = null
+            pill.visibility = View.GONE
+            (pill.parent as? ViewGroup)?.removeView(pill)
+        }
+
         fun updateTitle(newTitle: String) {
             title = newTitle
             titleView.text = newTitle
         }
 
         fun toggleMenu() {
+            dismissSelectionToolbar()
             val opening = menuDrawer.visibility != View.VISIBLE
             menuDrawer.visibility = if (opening) View.VISIBLE else View.GONE
             menuBackdrop?.visibility = if (opening) View.VISIBLE else View.GONE
@@ -382,6 +403,7 @@ class FloatingWindowManager(
 
     private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
     private val activeWindows = LinkedHashMap<String, ManagedWindow>()
+    private val attachedSelectionWebViews = WeakHashMap<WebView, Boolean>()
     @Volatile
     private var isShieldHidden = false
 
@@ -486,7 +508,28 @@ class FloatingWindowManager(
                     outsideMenuDismissHandler?.invoke(ev)
                 }
                 if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                    managedRef?.let { ensureInputFocusFlags(it) }
+                    managedRef?.let { m ->
+                        ensureInputFocusFlags(m)
+                        m.bodyOverlay?.let { overlay ->
+                            val overlayLoc = IntArray(2)
+                            overlay.getLocationOnScreen(overlayLoc)
+                            m.lastTouchOverlayX = ev.rawX - overlayLoc[0]
+                            m.lastTouchOverlayY = ev.rawY - overlayLoc[1]
+                        }
+                        m.selectionToolbarView?.let { pill ->
+                            val pillLoc = IntArray(2)
+                            pill.getLocationOnScreen(pillLoc)
+                            val rx = ev.rawX.toInt()
+                            val ry = ev.rawY.toInt()
+                            val insidePill = rx >= pillLoc[0] && rx <= pillLoc[0] + pill.width &&
+                                ry >= pillLoc[1] && ry <= pillLoc[1] + pill.height
+                            if (!insidePill) {
+                                m.dismissSelectionToolbar()
+                            }
+                        }
+                    }
+                } else if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    managedRef?.dismissSelectionToolbar()
                 }
             }
             onBottomSwipeUpClose = {
@@ -509,7 +552,9 @@ class FloatingWindowManager(
             onWindowBackKey = {
                 val m = managedRef
                 if (m != null) {
-                    if (m.menuDrawer.visibility == View.VISIBLE) {
+                    if (m.selectionToolbarView != null) {
+                        m.dismissSelectionToolbar()
+                    } else if (m.menuDrawer.visibility == View.VISIBLE) {
                         m.closeMenu()
                     } else if (m.onBackPressed?.invoke() != true) {
                         closeWindow(m.windowId)
@@ -828,7 +873,8 @@ class FloatingWindowManager(
             savedBounds = WindowBounds(initialX, initialY, defaultW, defaultH),
             menuHeaderContainer = menuHeaderContainer,
             menuBackdrop = menuBackdrop,
-            titleAccessoryContainer = titleAccessoryContainer
+            titleAccessoryContainer = titleAccessoryContainer,
+            bodyOverlay = bodyOverlay
         )
         managedRef = managed
 
@@ -1035,6 +1081,7 @@ class FloatingWindowManager(
             windowManager.addView(root, lp)
             root.requestFocus()
             activeWindows[windowId] = managed
+            attachSelectionToolbarToChildWebViews(managed, contentHost)
             onWindowOrderChanged?.invoke()
             managed
         } catch (e: Exception) {
@@ -1042,6 +1089,365 @@ class FloatingWindowManager(
             runCatching { cleanup?.invoke() }
             null
         }
+    }
+
+    private fun attachSelectionToolbarToChildWebViews(managed: ManagedWindow, view: View) {
+        if (view is WebView) {
+            attachWebViewSelectionToolbar(managed, view)
+            return
+        }
+        if (view is ViewGroup) {
+            view.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+                override fun onChildViewAdded(parent: View?, child: View?) {
+                    if (child != null) {
+                        attachSelectionToolbarToChildWebViews(managed, child)
+                    }
+                }
+
+                override fun onChildViewRemoved(parent: View?, child: View?) {}
+            })
+            for (i in 0 until view.childCount) {
+                attachSelectionToolbarToChildWebViews(managed, view.getChildAt(i))
+            }
+        }
+    }
+
+    @SuppressLint("JavascriptInterface")
+    fun attachWebViewSelectionToolbar(managed: ManagedWindow, webView: WebView) {
+        if (attachedSelectionWebViews[webView] == true) return
+        attachedSelectionWebViews[webView] = true
+        val mainHandler = Handler(Looper.getMainLooper())
+        val bridge = object {
+            @JavascriptInterface
+            fun onInputLongPressed(xCss: Float, yCss: Float, hasSelection: Boolean, isEditable: Boolean) {
+                if (!isEditable && !hasSelection) return
+                mainHandler.post {
+                    val d = webView.resources.displayMetrics.density.coerceAtLeast(1f)
+                    val overlay = managed.bodyOverlay ?: return@post
+                    val fallbackLoc = IntArray(2)
+                    val wvLoc = IntArray(2)
+                    overlay.getLocationOnScreen(fallbackLoc)
+                    webView.getLocationOnScreen(wvLoc)
+                    val anchorX = if (managed.lastTouchOverlayX > 1f) {
+                        managed.lastTouchOverlayX
+                    } else {
+                        (wvLoc[0] - fallbackLoc[0]) + xCss * d
+                    }
+                    val anchorY = if (managed.lastTouchOverlayY > 1f) {
+                        managed.lastTouchOverlayY
+                    } else {
+                        (wvLoc[1] - fallbackLoc[1]) + yCss * d
+                    }
+                    showCustomWebViewSelectionToolbar(
+                        managed = managed,
+                        webView = webView,
+                        anchorX = anchorX,
+                        anchorY = anchorY,
+                        hasSelection = hasSelection,
+                        isEditable = isEditable
+                    )
+                }
+            }
+
+            @JavascriptInterface
+            fun onPointerDownDismiss() {
+                mainHandler.post {
+                    managed.dismissSelectionToolbar()
+                }
+            }
+
+            @JavascriptInterface
+            fun onCopiedText(text: String) {
+                if (text.isEmpty()) return
+                mainHandler.post {
+                    runCatching {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("SmartDot", text))
+                    }
+                }
+            }
+        }
+        runCatching {
+            webView.addJavascriptInterface(bridge, "SmartDotSelectionBridge")
+        }
+        webView.isLongClickable = true
+        webView.setOnLongClickListener {
+            val hitType = runCatching { webView.hitTestResult.type }.getOrDefault(WebView.HitTestResult.UNKNOWN_TYPE)
+            val hitEditable = hitType == WebView.HitTestResult.EDIT_TEXT_TYPE
+            val checkJs = """
+                (function() {
+                    var el = window.__smartDotLastTarget || document.activeElement;
+                    var isEd = !!el && (
+                        el.tagName === 'TEXTAREA' ||
+                        el.tagName === 'INPUT' ||
+                        el.isContentEditable ||
+                        (el.closest && !!el.closest('textarea, input, [contenteditable="true"]'))
+                    );
+                    var sel = '';
+                    if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd) {
+                        sel = (el.value || '').substring(el.selectionStart, el.selectionEnd);
+                    } else if (window.getSelection) {
+                        sel = window.getSelection().toString();
+                    }
+                    return JSON.stringify({ ed: isEd, sel: (sel && sel.trim().length > 0) });
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(checkJs) { raw ->
+                val obj = runCatching {
+                    val unwrapped = if (raw != null && raw.startsWith("\"")) JSONObject("{\"v\":$raw}").getString("v") else raw.orEmpty()
+                    JSONObject(unwrapped)
+                }.getOrNull()
+                val isEd = hitEditable || obj?.optBoolean("ed", false) == true
+                val hasSel = obj?.optBoolean("sel", false) == true
+                if (isEd || hasSel) {
+                    showCustomWebViewSelectionToolbar(
+                        managed = managed,
+                        webView = webView,
+                        anchorX = managed.lastTouchOverlayX.takeIf { it > 1f } ?: (webView.width * 0.5f),
+                        anchorY = managed.lastTouchOverlayY.takeIf { it > 1f } ?: (webView.height * 0.5f),
+                        hasSelection = hasSel,
+                        isEditable = isEd
+                    )
+                }
+            }
+            // Block Android's broken TYPE_FLOATING ActionMode inside WindowManager overlays
+            hitEditable
+        }
+        webView.evaluateJavascript(WEBVIEW_SELECTION_LONG_PRESS_JS, null)
+    }
+
+    private fun showCustomWebViewSelectionToolbar(
+        managed: ManagedWindow,
+        webView: WebView,
+        anchorX: Float,
+        anchorY: Float,
+        hasSelection: Boolean,
+        isEditable: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        if (now - managed.lastToolbarShownMs < 280L && managed.selectionToolbarView != null) {
+            return
+        }
+        managed.lastToolbarShownMs = now
+        managed.dismissSelectionToolbar()
+
+        val overlay = managed.bodyOverlay ?: return
+        val d = density
+        val hasImage = isEditable && FloatingMiniApps.hasClipboardImageQuick(context)
+
+        val pillRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6 * d).toInt(), (4 * d).toInt(), (6 * d).toInt(), (4 * d).toInt())
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+
+        fun addActionChip(label: String, textColor: Int = Color.WHITE, onTap: () -> Unit) {
+            val tv = TextView(context).apply {
+                text = label
+                textSize = 12f
+                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                setTextColor(textColor)
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                isFocusable = false
+                isFocusableInTouchMode = false
+                minHeight = (34 * d).toInt()
+                setPadding((10 * d).toInt(), (6 * d).toInt(), (10 * d).toInt(), (6 * d).toInt())
+                setOnClickListener {
+                    managed.dismissSelectionToolbar()
+                    onTap()
+                }
+            }
+            pillRow.addView(tv)
+        }
+
+        fun addDivider() {
+            pillRow.addView(View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    (1 * d).toInt().coerceAtLeast(1),
+                    (16 * d).toInt()
+                ).apply {
+                    marginStart = (1 * d).toInt()
+                    marginEnd = (1 * d).toInt()
+                }
+                setBackgroundColor(Color.argb(90, 148, 163, 184))
+            })
+        }
+
+        fun runCopyOrCutJs(isCut: Boolean) {
+            val cmd = if (isCut) "cut" else "copy"
+            val js = """
+                (function() {
+                    var el = window.__smartDotLastTarget || document.activeElement;
+                    var s = '';
+                    if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd) {
+                        var st = el.selectionStart, en = el.selectionEnd;
+                        s = (el.value || '').substring(st, en);
+                        if (s && window.SmartDotSelectionBridge) window.SmartDotSelectionBridge.onCopiedText(s);
+                        if ('$cmd' === 'cut') {
+                            var ok = document.execCommand('cut');
+                            if (!ok) {
+                                var nextVal = el.value.slice(0, st) + el.value.slice(en);
+                                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                                var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                                if (desc && desc.set) desc.set.call(el, nextVal); else el.value = nextVal;
+                                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteByCut' }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
+                        } else {
+                            document.execCommand('copy');
+                        }
+                    } else {
+                        s = window.getSelection ? window.getSelection().toString() : '';
+                        if (s && window.SmartDotSelectionBridge) window.SmartDotSelectionBridge.onCopiedText(s);
+                        document.execCommand('$cmd');
+                    }
+                    return s || '';
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+            Toast.makeText(context, if (isCut) "Cut" else "Copied", Toast.LENGTH_SHORT).show()
+        }
+
+        fun runPasteTextJs() {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = runCatching {
+                cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull().orEmpty()
+            if (clipText.isEmpty()) {
+                if (FloatingMiniApps.hasClipboardImageQuick(context)) {
+                    val b64 = FloatingMiniApps.readClipboardImageBase64(context)
+                    if (!b64.isNullOrEmpty()) {
+                        webView.evaluateJavascript(FloatingMiniApps.getBase64ClipboardPasteScript(b64), null)
+                        return
+                    }
+                }
+                Toast.makeText(context, "Clipboard empty", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val safeTxt = JSONObject.quote(clipText)
+            val js = """
+                (function() {
+                    var t = $safeTxt;
+                    var el = window.__smartDotLastTarget || document.activeElement;
+                    if (el && el.closest && !(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) {
+                        var inner = el.closest('textarea, input, [contenteditable="true"]');
+                        if (inner) el = inner;
+                    }
+                    if (el && typeof el.focus === 'function') el.focus();
+                    var inserted = false;
+                    try { inserted = document.execCommand('insertText', false, t); } catch (_) {}
+                    if (!inserted && el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+                        var s = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+                        var e = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+                        var nextVal = el.value.slice(0, s) + t + el.value.slice(e);
+                        var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                        var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && desc.set) desc.set.call(el, nextVal); else el.value = nextVal;
+                        try { el.setSelectionRange(s + t.length, s + t.length); } catch (_) {}
+                    }
+                    if (el) {
+                        try {
+                            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: t }));
+                        } catch (_) {
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    return inserted ? 'exec' : 'fallback';
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+        }
+
+        if (isEditable && hasSelection) {
+            addActionChip("Cut") { runCopyOrCutJs(isCut = true) }
+            addDivider()
+        }
+        if (hasSelection) {
+            addActionChip("Copy") { runCopyOrCutJs(isCut = false) }
+            addDivider()
+        }
+        if (isEditable) {
+            addActionChip("Paste", textColor = Color.parseColor("#38BDF8")) { runPasteTextJs() }
+            addDivider()
+        }
+        if (hasImage) {
+            addActionChip("Paste Image", textColor = Color.parseColor("#34D399")) {
+                val b64 = FloatingMiniApps.readClipboardImageBase64(context)
+                if (!b64.isNullOrEmpty()) {
+                    webView.evaluateJavascript(FloatingMiniApps.getBase64ClipboardPasteScript(b64), null)
+                } else {
+                    Toast.makeText(context, "No image in clipboard", Toast.LENGTH_SHORT).show()
+                }
+            }
+            addDivider()
+        }
+        addActionChip("Select All") {
+            val js = """
+                (function() {
+                    var el = window.__smartDotLastTarget || document.activeElement;
+                    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.select === 'function') {
+                        el.focus();
+                        el.select();
+                    } else {
+                        document.execCommand('selectAll');
+                    }
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+        }
+
+        val hScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            addView(pillRow)
+        }
+        val pillContainer = FrameLayout(context).apply {
+            tag = "fw_selection_toolbar_${managed.windowId}"
+            isFocusable = false
+            isFocusableInTouchMode = false
+            elevation = 16f * d
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 18f * d
+                setColor(Color.parseColor("#0F172A"))
+                setStroke((1.2f * d).toInt().coerceAtLeast(1), managed.accentColor)
+            }
+            addView(hScroll)
+        }
+
+        val maxW = (overlay.width - (16 * d).toInt()).coerceAtLeast((180 * d).toInt())
+        pillContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(overlay.height.coerceAtLeast(100), View.MeasureSpec.AT_MOST)
+        )
+        val pillW = pillContainer.measuredWidth.coerceAtMost(maxW)
+        val pillH = pillContainer.measuredHeight.coerceAtLeast((40 * d).toInt())
+        val marginPx = (8 * d).toInt()
+        val leftPx = (anchorX - pillW / 2f).toInt().coerceIn(marginPx, (overlay.width - pillW - marginPx).coerceAtLeast(marginPx))
+        val aboveY = (anchorY - pillH - (18 * d).toInt()).toInt()
+        val topPx = if (aboveY >= marginPx) {
+            aboveY
+        } else {
+            (anchorY + (24 * d).toInt()).toInt().coerceIn(marginPx, (overlay.height - pillH - (54 * d).toInt()).coerceAtLeast(marginPx))
+        }
+
+        pillContainer.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        ).apply {
+            leftMargin = leftPx
+            topMargin = topPx
+        }
+        managed.selectionToolbarView = pillContainer
+        overlay.addView(pillContainer)
+        pillContainer.bringToFront()
+        runCatching { webView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
     }
 
     var onWindowOrderChanged: (() -> Unit)? = null
@@ -1230,6 +1636,7 @@ class FloatingWindowManager(
         dockSide: EdgeDockSide = EdgeDockSide.NONE
     ) {
         if (managed.isMinimized) return
+        managed.dismissSelectionToolbar()
         managed.closeMenu()
         managed.isMinimized = true
         managed.edgeDockSide = dockSide
@@ -1391,6 +1798,7 @@ class FloatingWindowManager(
 
     fun closeWindow(windowId: String) {
         val managed = activeWindows.remove(windowId) ?: return
+        managed.dismissSelectionToolbar()
         managed.bubbleView?.let { bubble ->
             runCatching { windowManager.removeView(bubble) }
         }
@@ -1472,5 +1880,57 @@ class FloatingWindowManager(
 
     companion object {
         private const val TAG = "FloatingWindowManager"
+
+        val WEBVIEW_SELECTION_LONG_PRESS_JS: String = """
+            (function() {
+                if (window.__smartDotSelToolbarInstalled) return;
+                window.__smartDotSelToolbarInstalled = true;
+                function resolveEditable(el) {
+                    if (!el) return null;
+                    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.isContentEditable) return el;
+                    if (el.closest) {
+                        var hit = el.closest('textarea, input, [contenteditable="true"]');
+                        if (hit) return hit;
+                    }
+                    return null;
+                }
+                function getSelectedText(el) {
+                    try {
+                        if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd) {
+                            return (el.value || '').substring(el.selectionStart, el.selectionEnd);
+                        }
+                        return window.getSelection ? window.getSelection().toString() : '';
+                    } catch (_) {
+                        return '';
+                    }
+                }
+                document.addEventListener('pointerdown', function(e) {
+                    var ed = resolveEditable(e.target);
+                    if (ed) window.__smartDotLastTarget = ed;
+                    if (window.SmartDotSelectionBridge && window.SmartDotSelectionBridge.onPointerDownDismiss) {
+                        window.SmartDotSelectionBridge.onPointerDownDismiss();
+                    }
+                }, true);
+                document.addEventListener('contextmenu', function(e) {
+                    try {
+                        var rawTarget = e.target;
+                        var editable = resolveEditable(rawTarget) || resolveEditable(document.activeElement);
+                        var selText = getSelectedText(editable || rawTarget);
+                        var hasSelection = !!(selText && selText.trim().length > 0);
+                        var isEditable = !!editable;
+                        if (!isEditable && !hasSelection) return;
+                        if (editable) window.__smartDotLastTarget = editable;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        var rect = (rawTarget && rawTarget.getBoundingClientRect) ? rawTarget.getBoundingClientRect() : null;
+                        var cx = (typeof e.clientX === 'number' && e.clientX > 0) ? e.clientX : (rect ? rect.left + rect.width / 2 : 120);
+                        var cy = (typeof e.clientY === 'number' && e.clientY > 0) ? e.clientY : (rect ? rect.top : 120);
+                        if (window.SmartDotSelectionBridge && window.SmartDotSelectionBridge.onInputLongPressed) {
+                            window.SmartDotSelectionBridge.onInputLongPressed(cx, cy, hasSelection, isEditable);
+                        }
+                    } catch (_) {}
+                }, true);
+            })();
+        """.trimIndent()
     }
 }

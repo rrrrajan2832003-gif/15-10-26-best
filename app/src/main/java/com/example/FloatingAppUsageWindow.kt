@@ -14,11 +14,13 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -29,14 +31,16 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 3-Day Chronological App Usage & Unlock Timeline (Pre-loaded in background, zero delay).
- * Uses UsageStatsManager.queryEvents(...) to reconstruct exact session-by-session usage:
- *   02:00 PM - 02:05 PM (5m) • Instagram
- *   02:05 PM - 02:05:30 PM (30s) • YouTube
- *   01:59 PM • Phone Unlocked
- * Strictly 3 day tabs: Today, Yesterday, Day Before Yesterday.
+ * 3-Day Reverse-Chronological App Usage & Unlock Timeline (Pre-loaded, lag-free RecyclerView):
+ * - Excludes any app session lasting less than 10 seconds (durationMs < 10_000L).
+ * - Merges consecutive sessions of the same app separated by <= 30 seconds.
+ * - Formats timestamps strictly as hh:mm a (no :ss seconds).
+ * - Displays newest sessions at the top, oldest at the bottom.
  */
 object FloatingAppUsageWindow {
+
+    private const val MIN_SESSION_DURATION_MS = 10_000L
+    private const val MERGE_GAP_MS = 30_000L
 
     sealed class TimelineItem {
         data class AppSession(
@@ -89,10 +93,6 @@ object FloatingAppUsageWindow {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    /**
-     * Pre-load & cache the 3-day chronological timeline in the background service
-     * so opening App Usage History renders instantaneously with zero spinner.
-     */
     fun preloadInBackground(context: Context, scope: CoroutineScope) {
         if (!hasUsageStatsPermission(context)) return
         scope.launch(Dispatchers.IO) {
@@ -121,7 +121,6 @@ object FloatingAppUsageWindow {
             val d = context.resources.displayMetrics.density
             fun dp(v: Float) = (v * d).toInt()
             val timeFmt = SimpleDateFormat("hh:mm a", Locale.getDefault())
-            val timeSecFmt = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
 
             var selectedDayOffset = 0 // 0 = Today, 1 = Yesterday, 2 = Day Before Yesterday
 
@@ -131,7 +130,6 @@ object FloatingAppUsageWindow {
                 setPadding(dp(10f), dp(8f), dp(10f), dp(18f))
             }
 
-            // 3 Day Tabs: Today | Yesterday | Day Before
             val tabsRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -151,43 +149,67 @@ object FloatingAppUsageWindow {
                 }
             }
 
-            // Compact summary banner
             val tvSummary = TextView(context).apply {
-                text = "Screen Time: 0s • 0 unlocks"
+                text = "Screen Time: 0m • 0 sessions • 0 unlocks"
                 textSize = 11.5f
                 setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
                 setTextColor(accentColor)
                 setPadding(dp(2f), 0, dp(2f), dp(6f))
             }
 
-            val listContainer = LinearLayout(context).apply {
+            val permContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-            val listScroll = ScrollView(context).apply {
-                isFillViewport = true
+                gravity = Gravity.CENTER
+                visibility = View.GONE
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     0,
                     1f
                 )
-                addView(listContainer)
+            }
+
+            val tvEmpty = TextView(context).apply {
+                text = "No usage sessions (10s+) recorded for this day."
+                textSize = 12f
+                setTextColor(Color.parseColor("#94A3B8"))
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            }
+
+            val adapter = UsageTimelineAdapter(timeFmt, d)
+            val recyclerView = RecyclerView(context).apply {
+                layoutManager = LinearLayoutManager(context)
+                this.adapter = adapter
+                itemAnimator = null
+                setHasFixedSize(false)
+                clipToPadding = false
+                setPadding(0, 0, 0, dp(8f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
             }
 
             fun renderPermissionPrompt() {
                 tvSummary.text = "Usage Access Needed"
-                listContainer.removeAllViews()
-                listContainer.addView(TextView(context).apply {
+                recyclerView.visibility = View.GONE
+                tvEmpty.visibility = View.GONE
+                permContainer.visibility = View.VISIBLE
+                permContainer.removeAllViews()
+                permContainer.addView(TextView(context).apply {
                     text = "Enable 'Usage Access' for Smart Shortcuts: All Features to view your exact 3-day app & unlock timeline."
                     textSize = 12f
                     setTextColor(Color.parseColor("#CBD5E1"))
                     gravity = Gravity.CENTER
-                    setPadding(dp(12f), dp(18f), dp(12f), dp(10f))
+                    setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
                 })
-                listContainer.addView(Button(context).apply {
+                permContainer.addView(Button(context).apply {
                     text = "Open Usage Access Settings"
                     textSize = 12f
                     isAllCaps = false
@@ -200,7 +222,7 @@ object FloatingAppUsageWindow {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         dp(40f)
-                    ).apply { gravity = Gravity.CENTER_HORIZONTAL }
+                    )
                     setOnClickListener {
                         runCatching {
                             context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
@@ -212,89 +234,15 @@ object FloatingAppUsageWindow {
             }
 
             fun renderDayData(data: DayTimelineData) {
+                permContainer.visibility = View.GONE
                 tvSummary.text = "Screen Time: ${formatDuration(data.totalScreenTimeMs)} • ${data.sessionCount} sessions • ${data.unlockCount} unlocks"
-                listContainer.removeAllViews()
-
                 if (data.items.isEmpty()) {
-                    listContainer.addView(TextView(context).apply {
-                        text = "No usage events recorded for this day."
-                        textSize = 12f
-                        setTextColor(Color.parseColor("#94A3B8"))
-                        gravity = Gravity.CENTER
-                        setPadding(dp(12f), dp(24f), dp(12f), dp(24f))
-                    })
-                    return
-                }
-
-                data.items.forEach { item ->
-                    when (item) {
-                        is TimelineItem.UnlockEvent -> {
-                            val row = LinearLayout(context).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = Gravity.CENTER_VERTICAL
-                                setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
-                                background = GradientDrawable().apply {
-                                    cornerRadius = dp(7f).toFloat()
-                                    setColor(Color.parseColor("#172554"))
-                                }
-                                layoutParams = LinearLayout.LayoutParams(
-                                    LinearLayout.LayoutParams.MATCH_PARENT,
-                                    LinearLayout.LayoutParams.WRAP_CONTENT
-                                ).apply { bottomMargin = dp(4f) }
-                            }
-                            row.addView(TextView(context).apply {
-                                text = "${timeFmt.format(Date(item.timestampMs))} • 🔓 Phone Unlocked"
-                                textSize = 10.5f
-                                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                                setTextColor(Color.parseColor("#93C5FD"))
-                                maxLines = 1
-                                ellipsize = TextUtils.TruncateAt.END
-                            })
-                            listContainer.addView(row)
-                        }
-                        is TimelineItem.AppSession -> {
-                            val row = LinearLayout(context).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = Gravity.CENTER_VERTICAL
-                                setPadding(dp(8f), dp(6f), dp(10f), dp(6f))
-                                background = GradientDrawable().apply {
-                                    cornerRadius = dp(8f).toFloat()
-                                    setColor(Color.parseColor("#1E293B"))
-                                }
-                                layoutParams = LinearLayout.LayoutParams(
-                                    LinearLayout.LayoutParams.MATCH_PARENT,
-                                    LinearLayout.LayoutParams.WRAP_CONTENT
-                                ).apply { bottomMargin = dp(4f) }
-                            }
-                            val iconView = ImageView(context).apply {
-                                layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply {
-                                    marginEnd = dp(8f)
-                                }
-                                if (item.icon != null) {
-                                    setImageDrawable(item.icon)
-                                } else {
-                                    setImageResource(android.R.drawable.sym_def_app_icon)
-                                }
-                            }
-                            val fmt = if (item.durationMs < 60_000L) timeSecFmt else timeFmt
-                            val rangeText = "${fmt.format(Date(item.startMs))} - ${fmt.format(Date(item.endMs))} (${formatDuration(item.durationMs)})"
-                            val textCol = LinearLayout(context).apply {
-                                orientation = LinearLayout.VERTICAL
-                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                            }
-                            textCol.addView(TextView(context).apply {
-                                text = "$rangeText • ${item.label}"
-                                textSize = 11f
-                                setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                                setTextColor(Color.WHITE)
-                                maxLines = 2
-                                ellipsize = TextUtils.TruncateAt.END
-                            })
-                            row.addView(iconView)
-                            row.addView(textCol)
-                            listContainer.addView(row)
-                        }
-                    }
+                    recyclerView.visibility = View.GONE
+                    tvEmpty.visibility = View.VISIBLE
+                } else {
+                    tvEmpty.visibility = View.GONE
+                    recyclerView.visibility = View.VISIBLE
+                    adapter.submitList(data.items)
                 }
             }
 
@@ -304,11 +252,9 @@ object FloatingAppUsageWindow {
                     return
                 }
                 val daySnap = selectedDayOffset
-                // Instant zero-delay render from background pre-loaded cache!
                 cachedDays[daySnap]?.let { cached ->
                     renderDayData(cached)
                 }
-                // Silently refresh in background without showing any loading spinner
                 scope.launch {
                     val fresh = withContext(Dispatchers.IO) {
                         buildTimelineForDay(context, daySnap)
@@ -350,10 +296,110 @@ object FloatingAppUsageWindow {
 
             root.addView(tabsRow)
             root.addView(tvSummary)
-            root.addView(listScroll)
+            root.addView(permContainer)
+            root.addView(tvEmpty)
+            root.addView(recyclerView)
             showSelectedDayInstantThenRefresh()
             root to {}
         }
+    }
+
+    private class UsageTimelineAdapter(
+        private val timeFmt: SimpleDateFormat,
+        private val density: Float
+    ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+        private var items: List<TimelineItem> = emptyList()
+
+        fun submitList(next: List<TimelineItem>) {
+            items = next
+            notifyDataSetChanged()
+        }
+
+        private fun dp(v: Float) = (v * density).toInt()
+
+        override fun getItemCount(): Int = items.size
+
+        override fun getItemViewType(position: Int): Int = when (items[position]) {
+            is TimelineItem.AppSession -> 1
+            is TimelineItem.UnlockEvent -> 2
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val ctx = parent.context
+            return if (viewType == 2) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(7f).toFloat()
+                        setColor(Color.parseColor("#172554"))
+                    }
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(4f) }
+                }
+                val tv = TextView(ctx).apply {
+                    textSize = 10.5f
+                    setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                row.addView(tv)
+                UnlockHolder(row, tv)
+            } else {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8f), dp(6f), dp(10f), dp(6f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(8f).toFloat()
+                        setColor(Color.parseColor("#1E293B"))
+                    }
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(4f) }
+                }
+                val icon = ImageView(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply {
+                        marginEnd = dp(8f)
+                    }
+                }
+                val tv = TextView(ctx).apply {
+                    textSize = 11f
+                    setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(icon)
+                row.addView(tv)
+                SessionHolder(row, icon, tv)
+            }
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val item = items[position]) {
+                is TimelineItem.UnlockEvent -> {
+                    (holder as UnlockHolder).tv.text = "${timeFmt.format(Date(item.timestampMs))} • 🔓 Phone Unlocked"
+                }
+                is TimelineItem.AppSession -> {
+                    val h = holder as SessionHolder
+                    if (item.icon != null) h.icon.setImageDrawable(item.icon)
+                    else h.icon.setImageResource(android.R.drawable.sym_def_app_icon)
+                    val rangeText = "${timeFmt.format(Date(item.startMs))} - ${timeFmt.format(Date(item.endMs))} (${formatDuration(item.durationMs)})"
+                    h.tv.text = "$rangeText • ${item.label}"
+                }
+            }
+        }
+
+        class SessionHolder(view: View, val icon: ImageView, val tv: TextView) : RecyclerView.ViewHolder(view)
+        class UnlockHolder(view: View, val tv: TextView) : RecyclerView.ViewHolder(view)
     }
 
     private fun buildTimelineForDay(context: Context, dayOffset: Int): DayTimelineData {
@@ -380,10 +426,8 @@ object FloatingAppUsageWindow {
             }.timeInMillis
         }
 
-        val items = ArrayList<TimelineItem>()
-        var totalScreenTimeMs = 0L
-        var sessionCount = 0
-        var unlockCount = 0
+        val rawSessions = ArrayList<TimelineItem.AppSession>()
+        val unlockEvents = ArrayList<TimelineItem.UnlockEvent>()
 
         var activePkg: String? = null
         var activeStartMs = 0L
@@ -392,7 +436,7 @@ object FloatingAppUsageWindow {
             val pkg = activePkg ?: return
             val dur = (closeAtMs - activeStartMs).coerceAtLeast(0L)
             activePkg = null
-            if (dur < 1000L || activeStartMs < startMs) return
+            if (dur <= 0L || activeStartMs < startMs) return
             val label = labelCache.getOrPut(pkg) {
                 runCatching {
                     val ai = pm.getApplicationInfo(pkg, 0)
@@ -402,7 +446,7 @@ object FloatingAppUsageWindow {
             val icon = iconCache[pkg] ?: runCatching {
                 pm.getApplicationIcon(pkg).also { iconCache[pkg] = it }
             }.getOrNull()
-            items.add(
+            rawSessions.add(
                 TimelineItem.AppSession(
                     packageName = pkg,
                     label = label,
@@ -412,8 +456,6 @@ object FloatingAppUsageWindow {
                     durationMs = dur
                 )
             )
-            totalScreenTimeMs += dur
-            sessionCount++
         }
 
         runCatching {
@@ -424,8 +466,7 @@ object FloatingAppUsageWindow {
                 val ts = event.timeStamp
                 when (event.eventType) {
                     UsageEvents.Event.KEYGUARD_HIDDEN -> {
-                        unlockCount++
-                        items.add(TimelineItem.UnlockEvent(ts, isUnlocked = true))
+                        unlockEvents.add(TimelineItem.UnlockEvent(ts, isUnlocked = true))
                     }
                     UsageEvents.Event.SCREEN_NON_INTERACTIVE,
                     UsageEvents.Event.KEYGUARD_SHOWN -> {
@@ -468,11 +509,43 @@ object FloatingAppUsageWindow {
             }
         }
 
+        // 1. Merge consecutive same-app sessions separated by <= 30 seconds
+        val mergedSessions = ArrayList<TimelineItem.AppSession>(rawSessions.size)
+        for (sess in rawSessions) {
+            val prev = mergedSessions.lastOrNull()
+            if (prev != null &&
+                prev.packageName == sess.packageName &&
+                (sess.startMs - prev.endMs) in 0L..MERGE_GAP_MS
+            ) {
+                mergedSessions[mergedSessions.lastIndex] = prev.copy(
+                    endMs = maxOf(prev.endMs, sess.endMs),
+                    durationMs = prev.durationMs + sess.durationMs
+                )
+            } else {
+                mergedSessions.add(sess)
+            }
+        }
+
+        // 2. Strictly hide/exclude any session lasting less than 10 seconds
+        val validSessions = mergedSessions.filter { it.durationMs >= MIN_SESSION_DURATION_MS }
+        val totalScreenTimeMs = validSessions.sumOf { it.durationMs }
+
+        // 3. Combine sessions + unlocks and sort NEWEST FIRST (reverse chronological)
+        val combined = ArrayList<TimelineItem>(validSessions.size + unlockEvents.size)
+        combined.addAll(validSessions)
+        combined.addAll(unlockEvents)
+        combined.sortByDescending {
+            when (it) {
+                is TimelineItem.AppSession -> it.startMs
+                is TimelineItem.UnlockEvent -> it.timestampMs
+            }
+        }
+
         return DayTimelineData(
-            items = items,
+            items = combined,
             totalScreenTimeMs = totalScreenTimeMs,
-            sessionCount = sessionCount,
-            unlockCount = unlockCount
+            sessionCount = validSessions.size,
+            unlockCount = unlockEvents.size
         )
     }
 
@@ -484,7 +557,6 @@ object FloatingAppUsageWindow {
         return when {
             hrs > 0 && mins > 0 -> "${hrs}h ${mins}m"
             hrs > 0 -> "${hrs}h"
-            mins > 0 && secs > 0 -> "${mins}m ${secs}s"
             mins > 0 -> "${mins}m"
             else -> "${secs}s"
         }

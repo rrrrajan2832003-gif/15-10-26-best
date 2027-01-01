@@ -509,12 +509,10 @@ class InlineTextOverlayController(
                 btnWordBrowserPreset2,
                 btnWordBrowserPreset3,
                 btnWordBrowserAiSend,
-                btnWordBrowserAiClear,
                 btnCutoutBrowserPreset1,
                 btnCutoutBrowserPreset2,
                 btnCutoutBrowserPreset3,
-                btnCutoutBrowserAiSend,
-                btnCutoutBrowserAiClear
+                btnCutoutBrowserAiSend
             )
         )
         wordBrowserAiRow.background = questionInputBg
@@ -523,6 +521,8 @@ class InlineTextOverlayController(
         fun styleClearButton(btn: ImageButton?, hasText: Boolean) {
             btn?.isEnabled = true
             btn?.alpha = 1f
+            btn?.setBackgroundColor(Color.TRANSPARENT)
+            btn?.setColorFilter(Color.WHITE, android.graphics.PorterDuff.Mode.SRC_IN)
         }
         styleClearButton(btnWordBrowserAiClear, !etWordBrowserAiQuestion.text.isNullOrEmpty())
         styleClearButton(btnCutoutBrowserAiClear, !etCutoutBrowserAiQuestion.text.isNullOrEmpty())
